@@ -289,7 +289,10 @@ export class AgyServer {
   }
 
   private async dispatch(req: Record<string, unknown>): Promise<unknown> {
-    if (req.kind === "hook") return this.serial(() => this.hook(req.input as AgyHookInput).catch((e) => this.failOpen("hook", e)));
+    if (req.kind === "hook") {
+      const input = req.input as AgyHookInput;
+      return this.serial(() => this.hook(input).catch((e) => this.failOpen("hook", e, input?.hookEventName)));
+    }
     if (req.kind === "command") {
       const line = String(req.line ?? "");
       const session = typeof req.session === "string" ? req.session : undefined;
@@ -311,7 +314,7 @@ export class AgyServer {
       const root = s?.host.project.root ?? null;
       const memory = s?.host.memory ?? null;
       const reason = checkAuxBash(command, { cfg, cwd, root, memory });
-      if (!reason) return null;
+      if (!reason) return { decision: "allow" };
       memory?.noteAuxBlocked(role, command, reason);
       return { decision: "deny", reason: `Blocked by realctx2 aux policy: ${reason}` };
     }
@@ -319,13 +322,13 @@ export class AgyServer {
     return null;
   }
 
-  private failOpen(where: string, e: unknown): null {
+  private failOpen(where: string, e: unknown, event?: string): Record<string, unknown> | null {
     try {
       this.session?.host.telemetry.event("agy.hook_failed", { where, error: errMsg(e) });
     } catch {
       // nothing left to do
     }
-    return null;
+    return event === "PreToolUse" ? { decision: "allow" } : null;
   }
 
   async command(line: string, sessionId?: string): Promise<string> {
@@ -412,7 +415,7 @@ export class AgyServer {
   async hook(input: AgyHookInput): Promise<Record<string, unknown> | null> {
     const event = input.hookEventName ?? "";
     const s = await this.open(input);
-    if (!s) return null;
+    if (!s) return event === "PreToolUse" ? { decision: "allow" } : null;
     const { host, adapter } = s;
     const engine = host.engine;
     const mem = host.memory;
@@ -450,7 +453,7 @@ export class AgyServer {
         s.events.set(id, pathEvent);
         adapter.noteToolCall(id, name, args);
         const res = await engine.onToolCall({ toolCallId: id, event: pathEvent, own });
-        if (!res) return null;
+        if (!res) return { decision: "allow" };
         adapter.noteToolResult(id, name, res.block, true);
         s.events.delete(id);
         return { decision: "deny", reason: res.block };

@@ -3,7 +3,8 @@
  * realctx2 hook & command client for Antigravity (agy).
  * Forwards Antigravity lifecycle hook JSON payloads over a local Unix socket to the
  * session's AgyServer (the plugin's MCP server) and prints strict protojson output.
- * On any error or timeout it prints {} and exits 0 so Antigravity carries on.
+ * On any error or timeout it prints {"decision":"allow"} for PreToolUse (and {} for
+ * other hooks) and exits 0 so Antigravity carries on.
  *
  *   realctx2-agy-hook <HookEvent>                   hook JSON on stdin
  *   realctx2-agy-hook command [--session <id>] ...  run a /realctx2 memory command
@@ -158,13 +159,29 @@ async function locate(sessionId, cwd, waitMs) {
   }
 }
 
+function fallbackFor(event) {
+  return event === "PreToolUse" ? '{"decision":"allow"}' : "{}";
+}
+
+function writeHookResponse(event, res) {
+  if (res && typeof res === "object" && !res.error) {
+    if (event === "PreToolUse" && (typeof res.decision !== "string" || !res.decision)) {
+      process.stdout.write('{"decision":"allow"}');
+      return;
+    }
+    process.stdout.write(JSON.stringify(res));
+    return;
+  }
+  process.stdout.write(fallbackFor(event));
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   // Aux child sessions: stay silent except for enforcing aux Bash policy on run_command
   if (process.env.REALCTX2_CHILD === "1") {
     const event = String(argv[0] || "");
     if (event !== "PreToolUse" || !process.env.REALCTX2_PARENT_SOCKET) {
-      process.stdout.write("{}");
+      process.stdout.write(fallbackFor(event));
       return;
     }
     let input = {};
@@ -175,7 +192,7 @@ async function main() {
     }
     const tool = String((input.toolCall && input.toolCall.name) || "");
     if (tool !== "run_command" && tool !== "Bash" && tool !== "bash") {
-      process.stdout.write("{}");
+      process.stdout.write(fallbackFor(event));
       return;
     }
     const args = (input.toolCall && input.toolCall.args) || {};
@@ -195,8 +212,7 @@ async function main() {
       );
       return;
     }
-    if (res && typeof res === "object" && !res.error) process.stdout.write(JSON.stringify(res));
-    else process.stdout.write("{}");
+    writeHookResponse(event, res);
     return;
   }
 
@@ -233,18 +249,18 @@ async function main() {
   const cwd = input.cwd || (Array.isArray(input.workspacePaths) && input.workspacePaths[0]) || process.cwd();
   const reg = await locate(input.conversationId, cwd, event === "SessionStart" ? 6000 : 0);
   if (!reg) {
-    process.stdout.write("{}");
+    process.stdout.write(fallbackFor(event));
     return;
   }
   const res = await ask(reg.socket, { kind: "hook", input }, budget || TIMEOUT_MS[event] || 5000);
-  if (res && typeof res === "object" && !res.error) process.stdout.write(JSON.stringify(res));
-  else process.stdout.write("{}");
+  writeHookResponse(event, res);
 }
 
 main()
   .catch(() => {
     try {
-      process.stdout.write("{}");
+      const event = String(process.argv[2] || "");
+      if (event !== "command") process.stdout.write(fallbackFor(event));
     } catch (_) {
       // ignore
     }

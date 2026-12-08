@@ -301,12 +301,12 @@ describe("Antigravity (agy) memory-only MCP server & hooks", () => {
       expect(denied!.reason).toContain(`[m:${gateId}]`);
       expect(denied!.reason).toContain("Never edit files in src/db/generated.");
 
-      // Repeating the edit on the same turn passes the gate (returns null -> allow normal permission flow)
+      // Repeating the edit on the same turn passes the gate (returns { decision: "allow" })
       const secondTry = await r.hook("PreToolUse", {
         stepIdx: 3,
         toolCall: { id: "tc_2", name: "edit_file", args: { Path: join(r.repo, "src/db/generated/client.ts") } },
       });
-      expect(secondTry).toBeNull();
+      expect(secondTry).toEqual({ decision: "allow" });
 
       // Reading a file queues its [paths] block on PostToolUse (returning null so tool output is untouched)
       // and injects it on PostInvocation!
@@ -323,7 +323,7 @@ describe("Antigravity (agy) memory-only MCP server & hooks", () => {
       });
       const readmeId = /\[m:([0-9a-z]{8})\]/.exec(rem3.content[0].text)![1]!;
 
-      expect(await r.hook("PreToolUse", { stepIdx: 4, toolCall: { id: "tc_3", name: "read_file", args: { Path: join(r.repo, "README.md") } } })).toBeNull();
+      expect(await r.hook("PreToolUse", { stepIdx: 4, toolCall: { id: "tc_3", name: "read_file", args: { Path: join(r.repo, "README.md") } } })).toEqual({ decision: "allow" });
       const postTool = await r.hook("PostToolUse", { stepIdx: 4, toolCall: { id: "tc_3", name: "read_file", args: { Path: join(r.repo, "README.md") } } });
       expect(postTool).toBeNull();
 
@@ -378,6 +378,15 @@ describe("Antigravity (agy) memory-only MCP server & hooks", () => {
 
       const started = await callHook("SessionStart", {});
       expect(started.injectSteps[0].systemMessage.systemMessage).toContain("## Long-term memory (realctx2)");
+
+      // Allowed PreToolUse must explicitly return { decision: "allow" } (not {}) per Antigravity's schema
+      const preAllowed = await callHook("PreToolUse", { stepIdx: 1, toolCall: { id: "tc_ok", name: "read_file", args: { Path: join(r.repo, "src/db/schema.ts") } } });
+      expect(preAllowed).toEqual({ decision: "allow" });
+
+      // Fail-open PreToolUse when no MCP server is registered must also return { decision: "allow" }
+      const noServerChild = exec(process.execPath, [AGY_HOOK, "PreToolUse"], { env: { ...process.env, REALCTX2_HOME: tmp("realctx2-empty-home-") }, cwd: r.repo });
+      noServerChild.child.stdin!.end(JSON.stringify({ conversationId: "missing", cwd: r.repo, toolCall: { id: "tc_miss", name: "read_file", args: { Path: join(r.repo, "README.md") } } }));
+      expect(JSON.parse((await noServerChild).stdout)).toEqual({ decision: "allow" });
 
       const cmd = await exec(process.execPath, [AGY_HOOK, "command", "--session", r.conversationId, "doctor"], { env, cwd: r.repo });
       expect(cmd.stdout).toContain("realctx2 doctor:");
@@ -466,7 +475,14 @@ describe("Antigravity (agy) aux runner & aux guard", () => {
       expect(gated.reason).toContain("Generated client must stay untouched.");
 
       const allowed = await runAuxHook("git status", parent.server.socket);
-      expect(allowed).toEqual({});
+      expect(allowed).toEqual({ decision: "allow" });
+
+      const nonBashAux = exec(process.execPath, [AGY_HOOK, "PreToolUse"], {
+        env: { ...process.env, REALCTX2_CHILD: "1", REALCTX2_PARENT_SOCKET: parent.server.socket } as NodeJS.ProcessEnv,
+        cwd: parent.repo,
+      });
+      nonBashAux.child.stdin!.end(JSON.stringify({ cwd: parent.repo, toolCall: { id: "t2", name: "read_file", args: { Path: join(parent.repo, "README.md") } } }));
+      expect(JSON.parse((await nonBashAux).stdout)).toEqual({ decision: "allow" });
 
       const unreachable = await runAuxHook("git status", join(tmp("dead-sock-"), "missing.sock"));
       expect(unreachable).toMatchObject({ decision: "deny" });
