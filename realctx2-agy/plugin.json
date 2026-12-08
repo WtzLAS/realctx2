@@ -1,0 +1,13 @@
+{
+  "name": "realctx2",
+  "version": "0.7.0",
+  "description": "Long-term memory manager for Antigravity (agy): three-scope CRDT memory graph, path-anchored rules, pre-edit gates, instruction ingest, and searchable earlier turns. Shares its stores with pi and Claude Code.",
+  "author": {
+    "name": "Wtz_LASR"
+  },
+  "homepage": "https://github.com/WtzLAS/realctx2",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/WtzLAS/realctx2"
+  }
+}

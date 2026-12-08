@@ -195,7 +195,7 @@ const ROLE_NAMES = new Set<string>(AUX_ROLES.map((r) => r.role));
  * (like `qemem.planner` or `ingest.slicer`) intact as a single segment.
  */
 export function splitConfigPath(path: string): string[] {
-  const m = /^(providers\.aux\.(?:pi|claudeCode)\.roles)\.(.+)$/.exec(path);
+  const m = /^(providers\.aux\.(?:pi|claudeCode|agy)\.roles)\.(.+)$/.exec(path);
   if (m) {
     const prefix = m[1]!.split(".");
     const rest = m[2]!;
@@ -929,17 +929,18 @@ function buildEmbeddingEndpointScreen(kind: "late" | "dense", cfg: Config, ctx?:
   };
 }
 
-function buildAuxRoleScreen(harness: "pi" | "claudeCode", role: AuxRole, cfg: Config): SettingScreenSpec {
+function buildAuxRoleScreen(harness: "pi" | "claudeCode" | "agy", role: AuxRole, cfg: Config): SettingScreenSpec {
   const roleMeta = AUX_ROLES.find((r) => r.role === role)!;
   const baseDefaults = ROLE_DEFAULTS[role];
   const basePath = `providers.aux.${harness}.roles.${role}`;
   const harnessModel = cfg.providers.aux[harness].model;
   const harnessThinking = cfg.providers.aux[harness].thinking;
   const effectiveDefaultThinking = roleMeta.transcriptOnly ? baseDefaults.thinking : (harnessThinking ?? baseDefaults.thinking);
+  const titlePrefix = harness === "pi" ? "Pi" : harness === "claudeCode" ? "Claude Code" : "Antigravity (agy)";
 
   return {
     id: basePath,
-    title: `${harness === "pi" ? "Pi" : "Claude Code"} Role · ${role}`,
+    title: `${titlePrefix} Role · ${role}`,
     subtitle: roleMeta.description,
     sections: [
       {
@@ -953,9 +954,11 @@ function buildAuxRoleScreen(harness: "pi" | "claudeCode", role: AuxRole, cfg: Co
             description:
               harness === "pi"
                 ? `Model for ${role} in <provider>/<model-id> format. Leave blank to inherit the pi harness default (${harnessModel ?? "active session model"}).`
-                : `Model alias or ID for ${role} (e.g. sonnet, haiku). Leave blank to inherit the Claude Code default (${harnessModel ?? "haiku"}).`,
-            placeholder: harness === "pi" ? "anthropic/claude-sonnet-4-5" : "sonnet",
-            nullLabel: `inherit (${harnessModel ?? (harness === "pi" ? "session model" : "haiku")})`,
+                : harness === "claudeCode"
+                  ? `Model alias or ID for ${role} (e.g. sonnet, haiku). Leave blank to inherit the Claude Code default (${harnessModel ?? "haiku"}).`
+                  : `Model ID for ${role} passed to \`agy -p --model\`. Leave blank to inherit the agy default (${harnessModel ?? "default agy model"}).`,
+            placeholder: harness === "pi" ? "anthropic/claude-sonnet-4-5" : harness === "claudeCode" ? "sonnet" : "gemini-2.5-flash",
+            nullLabel: `inherit (${harnessModel ?? (harness === "pi" ? "session model" : harness === "claudeCode" ? "haiku" : "default agy model")})`,
             modelPicker: harness === "pi",
           },
           {
@@ -1002,7 +1005,7 @@ function buildAuxRoleScreen(harness: "pi" | "claudeCode", role: AuxRole, cfg: Co
   };
 }
 
-function summarizeRole(harness: "pi" | "claudeCode", role: AuxRole, cfg: Config): string {
+function summarizeRole(harness: "pi" | "claudeCode" | "agy", role: AuxRole, cfg: Config): string {
   const over = cfg.providers.aux[harness].roles?.[role];
   const base = ROLE_DEFAULTS[role];
   const parts: string[] = [];
@@ -1015,15 +1018,18 @@ function summarizeRole(harness: "pi" | "claudeCode", role: AuxRole, cfg: Config)
   return `default (${base.thinking}, ${base.maxTurns}t, ${Math.round(base.timeoutMs / 1000)}s)`;
 }
 
-function buildAuxHarnessScreen(harness: "pi" | "claudeCode"): SettingScreenSpec {
+function buildAuxHarnessScreen(harness: "pi" | "claudeCode" | "agy"): SettingScreenSpec {
   const basePath = `providers.aux.${harness}`;
   const isPi = harness === "pi";
+  const isClaude = harness === "claudeCode";
   return {
     id: basePath,
-    title: isPi ? "Aux Harness · pi" : "Aux Harness · Claude Code",
+    title: isPi ? "Aux Harness · pi" : isClaude ? "Aux Harness · Claude Code" : "Aux Harness · Antigravity (agy)",
     subtitle: isPi
       ? "Defaults and per-role overrides for aux sessions running inside pi's modelRegistry"
-      : "Defaults and per-role overrides for aux sessions running via `claude -p`",
+      : isClaude
+        ? "Defaults and per-role overrides for aux sessions running via `claude -p`"
+        : "Defaults and per-role overrides for aux sessions running via `agy -p`",
     sections: [
       {
         id: "defaults",
@@ -1035,8 +1041,10 @@ function buildAuxHarnessScreen(harness: "pi" | "claudeCode"): SettingScreenSpec 
             label: "Default aux model",
             description: isPi
               ? "Default model (<provider>/<model-id>) for pi aux roles without their own override. Leave unset to use the active session's model."
-              : "Default model alias or ID passed to `claude -p --model` (default: haiku).",
-            placeholder: isPi ? "provider/model-id" : "haiku",
+              : isClaude
+                ? "Default model alias or ID passed to `claude -p --model` (default: haiku)."
+                : "Default model ID passed to `agy -p --model`. Leave unset to use agy's default model.",
+            placeholder: isPi ? "provider/model-id" : isClaude ? "haiku" : "gemini-2.5-flash",
             nullLabel: isPi ? "(active session model)" : "(default)",
             modelPicker: isPi,
           },
@@ -1219,6 +1227,17 @@ export const SETTINGS_CATEGORIES: SettingCategory[] = [
                 return `${c.providers.aux.claudeCode.model ?? "haiku"} · ${c.providers.aux.claudeCode.thinking ?? "medium"}${count ? ` · ${count} role override${count === 1 ? "" : "s"}` : ""}`;
               },
               build: () => buildAuxHarnessScreen("claudeCode"),
+            },
+            {
+              kind: "subscreen",
+              id: "providers.aux.agy",
+              label: "Antigravity (agy) aux harness & roles",
+              description: "Configure default model, thinking level, and per-role overrides for memory aux sessions running through `agy -p`.",
+              summary: (c) => {
+                const count = Object.keys(c.providers.aux.agy.roles ?? {}).length;
+                return `${c.providers.aux.agy.model ?? "default"} · ${c.providers.aux.agy.thinking ?? "medium"}${count ? ` · ${count} role override${count === 1 ? "" : "s"}` : ""}`;
+              },
+              build: () => buildAuxHarnessScreen("agy"),
             },
           ],
         },

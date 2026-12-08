@@ -78,10 +78,11 @@ function ingestWorld(files: Record<string, string>, over: Parameters<typeof worl
 
 let savedEnv: Record<string, string | undefined>;
 beforeEach(() => {
-  savedEnv = { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR };
+  savedEnv = { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, GEMINI_CONFIG_DIR: process.env.GEMINI_CONFIG_DIR };
   const home = tmp("realctx2-fakehome-");
   process.env.CLAUDE_CONFIG_DIR = join(home, ".claude");
   process.env.PI_CODING_AGENT_DIR = join(home, ".pi", "agent");
+  process.env.GEMINI_CONFIG_DIR = join(home, ".gemini");
   return () => {
     for (const [k, v] of Object.entries(savedEnv)) if (v === undefined) delete process.env[k];
     else process.env[k] = v;

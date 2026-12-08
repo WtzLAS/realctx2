@@ -33,9 +33,9 @@ async function hostRig(o: { repo?: string; home?: string; sessionId?: string; cf
   }
   const home = o.home ?? join(tmp("realctx2-home-"), "realctx2");
   process.env.REALCTX2_NO_WORKER = "1";
-  const now = { t: Date.parse("2026-11-20T10:00:00.000Z") };
+  const now = { t: Date.now() };
   const layout = new Layout(home);
-  const host = new Host({ adapter: new FakeHarness(new FakeAux(), 2), cwd: repo, sessionId: o.sessionId ?? "sess-aux", trusted: true, layout, decision: new FakeDecision(), late: null, dense: null, cfg: testConfig({ context: { maxWindow: 32000 }, ...((o.cfg as object) ?? {}) }), clock: () => new Date(now.t), random: () => 0.99 });
+  const host = new Host({ adapter: new FakeHarness(new FakeAux(), 2), cwd: repo, sessionId: o.sessionId ?? "sess-aux", trusted: true, layout, decision: new FakeDecision(), late: null, dense: null, cfg: testConfig({ context: { maxWindow: 32000 }, storage: { gitLfs: "off" }, ...((o.cfg as object) ?? {}) }), clock: () => new Date(now.t), random: () => 0.99 });
   await host.start();
   const tools = Object.fromEntries(host.tools().map((t) => [t.key, t])) as Record<string, ToolDef>;
   return { host, repo, home, layout, tools, now };

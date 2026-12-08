@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { type Config, DEFAULT_CONFIG, deepMerge } from "../../src/core/config.ts";
@@ -11,7 +11,7 @@ import { contentHash } from "../../src/util/text.ts";
 const made: string[] = [];
 
 export function tmp(prefix = "realctx2-"): string {
-  const d = mkdtempSync(join(tmpdir(), prefix));
+  const d = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   made.push(d);
   return d;
 }

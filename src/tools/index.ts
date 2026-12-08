@@ -4,7 +4,7 @@
  */
 import type { JSONSchema, ToolCallContext, ToolDef, ToolResultPayload } from "../core/types.ts";
 import { errMsg } from "../util/errors.ts";
-import { AUX_TOOL_KEYS, fail, TOOL_KEYS, type ToolEnv, type ToolKey, toolNames } from "./env.ts";
+import { AUX_TOOL_KEYS, fail, MEMORY_TOOL_KEYS, TOOL_KEYS, type ToolEnv, type ToolKey, toolNames } from "./env.ts";
 import { runInspect } from "./inspect.ts";
 import { runIntent } from "./intent.ts";
 import { runForget, runRemember } from "./memwrite.ts";
@@ -12,7 +12,7 @@ import { runRecall } from "./recall.ts";
 import { runSearch } from "./search.ts";
 
 export { promptSection, PROMPT_SECTION_ID, RULES_SECTION_ID } from "./prompt.ts";
-export { AUX_TOOL_KEYS, TOOL_KEYS, type ToolEnv, type ToolKey, toolNames } from "./env.ts";
+export { AUX_TOOL_KEYS, MEMORY_TOOL_KEYS, TOOL_KEYS, type ToolEnv, type ToolKey, toolNames } from "./env.ts";
 
 const ID_DESC = "An ID as shown in context, with or without brackets: m:… (memory), t:… (consolidated turns), r:… (raw turn) or o:… (stored tool output).";
 
@@ -141,6 +141,8 @@ const RUNNERS: Record<ToolKey, (env: ToolEnv, params: Record<string, unknown>, c
 export interface BuildOptions {
   /** Aux sessions get `search` (quick mode only), `recall` and `inspect` (§9.3.2). */
   aux?: boolean;
+  /** Memory-only mode: expose memory tools (`search`, `recall`, `inspect`, `remember`, `forget`), omitting `intent`. */
+  memoryOnly?: boolean;
   /** Name prefix the harness adds on its own (Claude Code: `mcp__realctx2__`); used in texts only. */
   displayPrefix?: string;
 }
@@ -149,7 +151,8 @@ export function buildTools(getEnv: () => ToolEnv | null, cfg: ToolEnv["cfg"], op
   const names = toolNames(cfg);
   const shown = toolNames(cfg, opts.displayPrefix ?? "");
   const schema = schemas(opts.aux === true);
-  const keys = (opts.aux ? AUX_TOOL_KEYS : TOOL_KEYS).filter((k) => (k !== "remember" || cfg.tools.remember) && (k !== "forget" || cfg.tools.forget));
+  const baseKeys = opts.aux ? AUX_TOOL_KEYS : opts.memoryOnly ? MEMORY_TOOL_KEYS : TOOL_KEYS;
+  const keys = baseKeys.filter((k) => (k !== "remember" || cfg.tools.remember) && (k !== "forget" || cfg.tools.forget));
   const meta: Record<ToolKey, { label: string; description: string; snippet: string; guidelines: string[]; readOnly: boolean }> = {
     search: {
       label: "Search memory and turns",

@@ -2,15 +2,27 @@
  * Guard for `bash` in aux sessions (§9.3.2): the deny list, writes outside the repository, and
  * the pre-edit gate for `immediate` memories. A blocked call returns an error to the aux session.
  */
-import { isAbsolute, relative, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { Config } from "../core/config.ts";
 import type { MemoryRuntime } from "../memory/runtime.ts";
 import { commandMatcher } from "../util/glob.ts";
 import { analyzeCommand, normalizeCommandParts } from "../util/shell.ts";
 import { pathEventOf } from "./pathevents.ts";
 
+function canonical(p: string): string {
+  const abs = resolve(p);
+  try {
+    return realpathSync(abs);
+  } catch {
+    const parent = dirname(abs);
+    if (parent === abs) return abs;
+    return join(canonical(parent), abs.slice(parent.length + (parent.endsWith("/") ? 0 : 1)));
+  }
+}
+
 function inside(root: string, abs: string): boolean {
-  const r = relative(root, abs);
+  const r = relative(canonical(root), canonical(abs));
   return r === "" || (!r.startsWith("..") && !isAbsolute(r));
 }
 

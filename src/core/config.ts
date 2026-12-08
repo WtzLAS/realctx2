@@ -71,6 +71,7 @@ export interface Config {
       guard: { deny: string[]; writesOutsideRepo: "block" | "allow" };
       pi: AuxHarnessConfig;
       claudeCode: AuxHarnessConfig;
+      agy: AuxHarnessConfig;
     };
   };
   context: {
@@ -223,6 +224,10 @@ export const DEFAULT_CONFIG: Config = {
         model: "haiku",
         thinking: "medium",
         roles: { precip: { model: "sonnet" }, palim: { model: "sonnet" }, "ingest.slicer": { model: "sonnet", thinking: "high" } },
+      },
+      agy: {
+        thinking: "medium",
+        roles: { "ingest.slicer": { thinking: "high" } },
       },
     },
   },
@@ -504,6 +509,10 @@ export function claudeDir(): string {
   return process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
 }
 
+export function geminiDir(): string {
+  return process.env.GEMINI_CONFIG_DIR || join(homedir(), ".gemini");
+}
+
 /** Directory layout (§6.1). */
 export class Layout {
   readonly home: string;
@@ -564,6 +573,9 @@ export class Layout {
   get claudeCodeDir(): string {
     return join(this.home, "claude-code");
   }
+  get agyDir(): string {
+    return join(this.home, "agy");
+  }
   /** `<repo>/.pi/realctx2` */
   static sharedDir(repoRoot: string, configDirName = ".pi"): string {
     return join(repoRoot, configDirName, "realctx2");
@@ -608,6 +620,7 @@ const DYNAMIC_PATHS = new Set([
   "providers.embedding.dense",
   "providers.aux.pi.roles",
   "providers.aux.claudeCode.roles",
+  "providers.aux.agy.roles",
   "tools.names",
 ]);
 

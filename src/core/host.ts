@@ -35,6 +35,8 @@ export interface HostOptions {
   trusted: boolean;
   /** Sub-sessions and subagents: path memories, the gate and the tools, but no Janus or Precip (§4.6.7). */
   light?: boolean;
+  /** Memory-only mode (e.g. Antigravity memory adapter): disables context engine and intent tool, keeps full memory runtime. */
+  memoryOnly?: boolean;
   layout?: Layout;
   fetch?: FetchLike;
   clock?: Clock;
@@ -78,6 +80,7 @@ export class Host {
   readonly sessionId: string;
   readonly sessionFile?: string;
   readonly light: boolean;
+  readonly memoryOnly: boolean;
   readonly trusted: boolean;
   readonly env: ToolEnv;
   readonly clock: Clock;
@@ -105,6 +108,7 @@ export class Host {
     this.sessionId = o.sessionId;
     this.sessionFile = o.sessionFile;
     this.light = o.light === true;
+    this.memoryOnly = o.memoryOnly === true;
     this.trusted = o.trusted;
     this.clock = o.clock ?? (() => new Date());
     this.toolPrefix = o.toolPrefix ?? "";
@@ -157,7 +161,7 @@ export class Host {
     }
     this.memory = memory;
     this.blobs = new BlobStore(this.layout.blobDir(o.sessionId), o.parentBlobDirs);
-    this.engine = new ContextEngine({ adapter: o.adapter, cfg: this.cfg, decision: this.decision, sessionId: o.sessionId, memory, blobs: this.blobs, telemetry: this.telemetry, clock: this.clock, light: this.light });
+    this.engine = new ContextEngine({ adapter: o.adapter, cfg: this.cfg, decision: this.decision, sessionId: o.sessionId, memory, blobs: this.blobs, telemetry: this.telemetry, clock: this.clock, light: this.light, memoryOnly: this.memoryOnly });
     this.env = {
       cfg: this.cfg,
       layout: this.layout,
@@ -297,7 +301,7 @@ export class Host {
 
   // ───────────── tools, command, prompt
   tools(opts: { aux?: boolean } = {}): ToolDef[] {
-    return buildTools(() => (this.closed ? null : this.env), this.cfg, { aux: opts.aux, displayPrefix: this.toolPrefix });
+    return buildTools(() => (this.closed ? null : this.env), this.cfg, { aux: opts.aux, memoryOnly: this.memoryOnly, displayPrefix: this.toolPrefix });
   }
 
   command(): CommandDef {
@@ -307,8 +311,8 @@ export class Host {
   /** The realctx2 system-prompt section (§8.2). The string changes only when the tool set does. */
   promptSection(): string {
     const available = this.registered ?? undefined;
-    const key = `${[...(available ?? [])].sort().join(",")}|${this.cfg.urgency.gate}|${this.memory ? 1 : 0}|${this.toolPrefix}`;
-    if (this.sectionCache?.key !== key) this.sectionCache = { key, text: promptSection(this.cfg, { prefix: this.toolPrefix, available, memory: !!this.memory }) };
+    const key = `${[...(available ?? [])].sort().join(",")}|${this.cfg.urgency.gate}|${this.memory ? 1 : 0}|${this.memoryOnly ? 1 : 0}|${this.toolPrefix}`;
+    if (this.sectionCache?.key !== key) this.sectionCache = { key, text: promptSection(this.cfg, { prefix: this.toolPrefix, available, memory: !!this.memory, memoryOnly: this.memoryOnly }) };
     return this.sectionCache.text;
   }
 

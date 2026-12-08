@@ -260,7 +260,7 @@ export interface CommandDef {
 export type JSONSchema = Record<string, unknown>;
 
 export interface HarnessAdapter {
-  readonly harness: "pi" | "claude-code" | "test";
+  readonly harness: "pi" | "claude-code" | "agy" | "test";
   capabilities: { level: 0 | 1 | 2 };
   /** Called once by the engine host, before anything else: the session's configuration and telemetry. */
   attach?(env: { cfg: import("./config.ts").Config; telemetry: import("./telemetry.ts").Telemetry; layout: import("./config.ts").Layout }): void;

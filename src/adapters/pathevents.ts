@@ -7,7 +7,7 @@ import { analyzeCommand } from "../util/shell.ts";
 
 export type ToolFamily = "read" | "edit" | "bash" | "list";
 
-/** Built-in tool names of both harnesses, by what they do to paths. */
+/** Built-in tool names of supported harnesses (pi, Claude Code, Antigravity), by what they do to paths. */
 const FAMILIES: Record<string, ToolFamily> = {
   // pi
   read: "read",
@@ -27,6 +27,20 @@ const FAMILIES: Record<string, ToolFamily> = {
   Grep: "list",
   Glob: "list",
   LS: "list",
+  // Antigravity (agy)
+  read_file: "read",
+  view_file: "read",
+  view_file_outline: "read",
+  view_code_item: "read",
+  edit_file: "edit",
+  write_file: "edit",
+  replace_file_content: "edit",
+  multi_replace_file_content: "edit",
+  write_to_file: "edit",
+  run_command: "bash",
+  grep_search: "list",
+  find_by_name: "list",
+  list_dir: "list",
 };
 
 function toolFamily(name: string): ToolFamily | undefined {
@@ -50,7 +64,7 @@ export interface PathResolver {
 }
 
 const SNAPSHOT_ID = /^v\d+\|(.+)\|\d+\|[\d.]+\|[\d.]+\|\d+$/;
-const RESULT_EDIT_TOOLS = new Set(["edit", "write", "replace", "replace_match", "insert", "copy", "move", "undo_last_change", "patch", "apply_patch", "Edit", "MultiEdit", "Write", "NotebookEdit"]);
+const RESULT_EDIT_TOOLS = new Set(["edit", "write", "replace", "replace_match", "insert", "copy", "move", "undo_last_change", "patch", "apply_patch", "Edit", "MultiEdit", "Write", "NotebookEdit", "edit_file", "write_file", "replace_file_content", "multi_replace_file_content", "write_to_file"]);
 const GLOB_CHARS = /[*?{}]/;
 
 /**
@@ -122,13 +136,13 @@ export function pathEventOf(toolName: string, input: Record<string, unknown> | u
   const family = toolFamily(toolName);
   if (!family || !input) return undefined;
   if (family === "bash") {
-    const command = firstString(input, ["command"]);
+    const command = firstString(input, ["command", "CommandLine"]);
     if (!command) return undefined;
     const effects = analyzeCommand(command, { cwd: r.cwd });
     const paths = [...effects.touched, ...effects.cds].map((p) => r.rel(p)).filter((p): p is string => p !== null);
     return { action: "command", paths: [...new Set(paths)], command, effects };
   }
-  const raw = firstString(input, ["path", "file_path", "notebook_path"]);
+  const raw = firstString(input, ["path", "file_path", "notebook_path", "Path", "TargetFile", "AbsolutePath", "File", "SearchPath", "SearchDirectory", "DirectoryPath"]);
   if (family === "list") {
     const rel = r.rel(raw ?? ".", r.cwd);
     return rel === null ? undefined : { action: "list", paths: [rel] };

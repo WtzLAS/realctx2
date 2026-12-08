@@ -9,6 +9,8 @@ import type { MemoryRuntime, SessionEntry } from "../memory/runtime.ts";
 
 export type ToolKey = "search" | "recall" | "inspect" | "remember" | "forget" | "intent";
 export const TOOL_KEYS: ToolKey[] = ["search", "recall", "inspect", "remember", "forget", "intent"];
+/** Tools exposed in memory-only mode (no context engine / intent stack). */
+export const MEMORY_TOOL_KEYS: ToolKey[] = ["search", "recall", "inspect", "remember", "forget"];
 /** Tools an aux session gets: they cannot start aux work of their own (§9.3.2). */
 export const AUX_TOOL_KEYS: ToolKey[] = ["search", "recall", "inspect"];
 
@@ -16,7 +18,7 @@ export interface ToolEnv {
   cfg: Config;
   layout: Layout;
   sessionId: string;
-  harness: "pi" | "claude-code" | "test";
+  harness: "pi" | "claude-code" | "agy" | "test";
   memory: MemoryRuntime | null;
   engine: ContextEngine | null;
   clock: Clock;

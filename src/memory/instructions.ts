@@ -3,10 +3,10 @@
  * storing items as pinned rules, reconciliation with learned memory, deletion and ignoring,
  * re-ingest of files that reappear, `export agents`, and the Claude Code auto-memory import.
  */
-import { copyFileSync, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { agentDir, claudeDir } from "../core/config.ts";
+import { agentDir, claudeDir, geminiDir } from "../core/config.ts";
 import type { CommandIO, DecisionQuestion, Kind, MemoryNode, PathAnchor, ScopedNode, ScopeName, Severity, TriggerAction, Urgency } from "../core/types.ts";
 import { binaryP, choiceProbs } from "../providers/decision.ts";
 import type { SourceSection } from "../storage/schema.ts";
@@ -22,7 +22,7 @@ import type { Candidate, MemoryWriter } from "./write.ts";
 export const GENERATED_MARK = "realctx2: generated";
 const SECTION_TOKENS = 6000;
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", "out", "target", "vendor", ".venv", "venv", "__pycache__", ".next", ".cache"]);
-const INSTRUCTION_NAMES = new Set(["AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD", "AGENTS.override.md", "CLAUDE.local.md"]);
+const INSTRUCTION_NAMES = new Set(["AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD", "GEMINI.md", "GEMINI.MD", "AGENTS.override.md", "CLAUDE.local.md"]);
 
 export type InstructionType = "agents" | "claude" | "override" | "local" | "rules" | "global" | "auto-memory" | "import";
 
@@ -252,9 +252,11 @@ export class Instructions {
     const parent = dirname(abs);
     const norm = abs.split(sep).join("/");
     if (/\/\.claude\/rules\/.+\.md$/.test(norm)) return { type: "rules", scope: "shared", dirAbs: norm.slice(0, norm.indexOf("/.claude/rules/")) };
+    const agyRules = /\/(\.agents?|_agents?)\/rules\/.+\.md$/.exec(norm);
+    if (agyRules) return { type: "rules", scope: "shared", dirAbs: norm.slice(0, agyRules.index) };
     if (basename(parent) === ".claude" && (name === "CLAUDE.md" || name === "CLAUDE.MD")) return { type: "claude", scope: "shared", dirAbs: dirname(parent) };
     if (name === "AGENTS.override.md") return { type: "override", scope: "shared", dirAbs: parent };
-    if (name === "AGENTS.md" || name === "AGENTS.MD") return { type: "agents", scope: "shared", dirAbs: parent };
+    if (name === "AGENTS.md" || name === "AGENTS.MD" || name === "GEMINI.md" || name === "GEMINI.MD") return { type: "agents", scope: "shared", dirAbs: parent };
     if (name === "CLAUDE.md" || name === "CLAUDE.MD") return { type: "claude", scope: "shared", dirAbs: parent };
     if (name === "CLAUDE.local.md") return { type: "local", scope: "personal", dirAbs: parent };
     return null;
@@ -267,7 +269,7 @@ export class Instructions {
     const out = new Set<string>();
     const consider = (rel: string) => {
       const name = basename(rel);
-      if (INSTRUCTION_NAMES.has(name) || /(^|\/)\.claude\/rules\/.+\.md$/.test(rel)) out.add(join(root, rel));
+      if (INSTRUCTION_NAMES.has(name) || /(^|\/)(?:\.claude|\.agents?|_agents?)\/rules\/.+\.md$/.test(rel)) out.add(join(root, rel));
     };
     if (git) {
       // tracked and untracked files; then ignored *files* (CLAUDE.local.md) — ignored directories stay collapsed and are skipped
@@ -307,7 +309,9 @@ export class Instructions {
     const add = (p: string) => existsSync(p) && out.push(p);
     add(join(agentDir(), "AGENTS.md"));
     add(join(claudeDir(), "CLAUDE.md"));
-    const rules = join(claudeDir(), "rules");
+    add(join(geminiDir(), "GEMINI.md"));
+    add(join(geminiDir(), "config", "GEMINI.md"));
+    add(join(geminiDir(), "config", "AGENTS.md"));
     const visit = (dir: string, depth: number) => {
       if (depth > 4 || !existsSync(dir)) return;
       for (const name of readdirSync(dir)) {
@@ -320,7 +324,8 @@ export class Instructions {
         }
       }
     };
-    visit(rules, 0);
+    visit(join(claudeDir(), "rules"), 0);
+    visit(join(geminiDir(), "config", "rules"), 0);
     return out;
   }
 
@@ -402,11 +407,29 @@ export class Instructions {
     if (!this.s.cfg.instructions.ignoreAfterIngest) return false;
     const state = this.ingestedScopes();
     const root = this.root;
-    const inRepo = root ? !relative(root, absPath).startsWith("..") : false;
-    if (inRepo) return state.project && this.classify(absPath) !== null;
+    let canon = resolve(absPath);
+    try {
+      canon = realpathSync(canon);
+    } catch {
+      try {
+        canon = join(realpathSync(dirname(canon)), basename(canon));
+      } catch {
+        // keep resolved path
+      }
+    }
+    const inRepo = root ? !relative(root, canon).startsWith("..") : false;
+    if (inRepo) return state.project && this.classify(canon) !== null;
     if (!state.global) return false;
-    const norm = absPath.split(sep).join("/");
-    return norm === join(agentDir(), "AGENTS.md").split(sep).join("/") || norm.startsWith(claudeDir().split(sep).join("/") + "/");
+    const norm = canon.split(sep).join("/");
+    const gDir = geminiDir().split(sep).join("/");
+    return (
+      norm === join(agentDir(), "AGENTS.md").split(sep).join("/") ||
+      norm.startsWith(claudeDir().split(sep).join("/") + "/") ||
+      norm === `${gDir}/GEMINI.md` ||
+      norm === `${gDir}/config/GEMINI.md` ||
+      norm === `${gDir}/config/AGENTS.md` ||
+      norm.startsWith(`${gDir}/config/rules/`)
+    );
   }
 
   /** Claude Code: patterns for `claudeMdExcludes` in `.claude/settings.local.json`. */

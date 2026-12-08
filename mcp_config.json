@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "realctx2": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/realctx2-agy/bin/realctx2-agy-mcp.cjs"]
+    }
+  }
+}

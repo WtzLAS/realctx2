@@ -1,0 +1,56 @@
+{
+  "realctx2": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./bin/realctx2-agy-hook.cjs SessionStart",
+        "timeout": 25
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./bin/realctx2-agy-hook.cjs PreInvocation",
+        "timeout": 25
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./bin/realctx2-agy-hook.cjs PreToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./bin/realctx2-agy-hook.cjs PostToolUse",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "node ./bin/realctx2-agy-hook.cjs PostInvocation",
+        "timeout": 25
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./bin/realctx2-agy-hook.cjs Stop",
+        "timeout": 25
+      }
+    ]
+  }
+}

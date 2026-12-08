@@ -41,6 +41,8 @@ export interface EngineOptions {
   clock?: Clock;
   /** Light mode for sub-sessions and subagents: no Janus, Precip or attribution (§4.6.7). */
   light?: boolean;
+  /** Memory-only mode: disables context engine (intent stack, Janus, Precip, Palim, oversize guard), keeps all memory features. */
+  memoryOnly?: boolean;
 }
 
 export interface ToolCallInfo {
@@ -144,6 +146,7 @@ export class ContextEngine {
   /** Episodes and knowledge handed to long-term memory (§5.3.4, §5.4.4). */
   private readonly harvester: Harvester;
   readonly light: boolean;
+  readonly memoryOnly: boolean;
   private readonly telemetry?: Telemetry;
   private readonly clock: Clock;
 
@@ -199,6 +202,7 @@ export class ContextEngine {
     this.telemetry = o.telemetry;
     this.clock = o.clock ?? (() => new Date());
     this.light = o.light === true;
+    this.memoryOnly = o.memoryOnly === true;
     const aux = () => {
       try {
         return this.adapter.aux();
@@ -245,12 +249,14 @@ export class ContextEngine {
     return this.adapter.capabilities.level;
   }
 
-  /** Whether the context engine is enabled for the active model (`maxWindow === 0` disables it). */
+  /** Whether the context engine is enabled for the active model (`maxWindow === 0` or `memoryOnly` disables it). */
   contextEnabled(): boolean {
+    if (this.memoryOnly) return false;
     return isContextEngineEnabled(this.cfg, this.adapter.modelName());
   }
 
   window(): number {
+    if (this.memoryOnly) return 0;
     return scaledContext(this.cfg, this.adapter.maxContextTokens(), this.adapter.modelName()).W;
   }
 

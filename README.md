@@ -9,13 +9,15 @@ Context and memory management for agent harnesses, implemented from
 - **Long-term memory**: a graph in three scopes (global, project-personal, project-shared) stored
   as Loro CRDT documents, with strength decay, forgetting, path-anchored rules, instruction-file
   ingest and background evolution.
-- **Two harnesses, one store**: a pi extension (full fidelity: persisted context edits) and a
-  Claude Code plugin (append-only: consolidation takes effect at Claude Code's own compaction).
+- **Three harnesses, one store**: a pi extension (full fidelity: persisted context edits), a
+  Claude Code plugin (append-only: consolidation takes effect at Claude Code's own compaction), and
+  an Antigravity (`agy`) plugin (memory-only: shared CRDT stores, path-anchored rules, pre-edit
+  gates, instruction ingest, and memory tools over MCP).
 
 ## Requirements
 
-- Node 22.18 or newer, or Bun. pi 1.5 and Claude Code 2.1 are the versions this was built and
-  run against. (Node 22.5 is enough for `node:sqlite`; running from source without a build needs
+- Node 22.18 or newer, or Bun. Built and tested against pi 1.8, Claude Code 2.1, and Antigravity
+  (`agy`) 1.5. (Node 22.5 is enough for `node:sqlite`; running from source without a build needs
   Node's type stripping, which is on by default from 22.18 and behind a flag from 22.6.)
 - git, for the shared scope and path tracking. Projects outside git get the global scope and
   `stat`-based path tracking.
@@ -26,7 +28,7 @@ Context and memory management for agent harnesses, implemented from
 npm install          # builds dist/ and the Claude Code skills through `prepare`
 npm run typecheck
 npm test             # vitest (test/*.test.ts)
-npm run build        # tsc → dist/, then scripts/gen-skills.mjs → realctx2-claude/skills/
+npm run build        # tsc → dist/, then scripts/gen-skills.mjs → realctx2-claude/skills/ & realctx2-agy/skills/
 ```
 
 `dist/` is not checked in, and nothing needs it: pi loads the extension from `src/index.ts`, and
@@ -70,6 +72,24 @@ On the first session realctx2 turns off Claude Code's auto memory in `~/.claude/
 (config `claudeCode.disableAutoMemory`, default on) and says so. `/realctx2:uninstall` restores
 it.
 
+**Antigravity (`agy`).** Install directly from GitHub or a local checkout:
+
+```bash
+agy plugin install https://github.com/WtzLAS/realctx2
+agy plugin install /path/to/realctx2                  # a local checkout
+agy plugin install /path/to/realctx2/realctx2-agy     # subfolder-only plugin bundle
+```
+
+Or register it in `.agents/plugins.json` (or `~/.gemini/config/plugins.json`). The repository
+root ships `.antigravity-plugin/plugin.json`, `mcp_config.json`, `hooks.json`, and `skills/`; on
+a GitHub install without `node_modules/`, the MCP launcher automatically stages the package and
+installs its runtime dependencies (`loro-crdt`, `picomatch`) into `PLUGIN_DATA` on first run.
+Antigravity manages its own context window, so the Antigravity plugin runs in memory-only mode:
+it exposes the five memory tools (`search`, `recall`, `inspect`, `remember`, `forget`) over MCP,
+injects session guidance and path-anchored rules via Antigravity lifecycle hooks, enforces the
+pre-edit gate, and shares the exact same Loro stores with `pi` and Claude Code. Memory commands
+are available through the bundled `realctx2` skill (`/realctx2 <command>`).
+
 ## Configuration
 
 The global file is `~/.pi/agent/realctx2/config.json` (`REALCTX2_HOME` moves the directory). A
@@ -82,7 +102,7 @@ realctx2 uses three outside resources. Each one is optional:
 |---|---|---|
 | Decision model (SystemOne or OpenAI Decisions format) | `providers.decision` | The aux model emulates decisions, with stricter thresholds. See the note on emulation below. |
 | Embedding models (OpenAI Embeddings format; dense, per-token, or both) | `providers.embedding.dense`, `.late` | BM25 and lexical overlap only |
-| Aux model | the harness's own model access: the session model in pi, `claude -p` in Claude Code | No consolidation, harvest or ingest; pressure control falls back to the harness's compaction |
+| Aux model | the harness's own model access: the session model in pi, `claude -p` in Claude Code, `agy -p` in Antigravity | No consolidation, harvest or ingest; pressure control falls back to the harness's compaction |
 
 ```json
 {
@@ -118,8 +138,10 @@ realctx2 uses three outside resources. Each one is optional:
 | `src/tools/`, `src/commands/` | The agent tools and the `/realctx2` commands |
 | `src/adapters/pi/` | The pi extension (L2) |
 | `src/adapters/claude-code/` | The Claude Code engine host: MCP server, hook socket, transcript reader, `claude -p` aux runner |
+| `src/adapters/agy/` | The Antigravity (`agy`) memory-only engine host: MCP server, hook adapter, `transcript.jsonl` reader, `agy -p` aux runner |
 | `src/worker/` | The model-free worker, started at session end and by the optional git hooks |
 | `realctx2-claude/` | The Claude Code plugin: manifest, `.mcp.json`, hooks, generated skills, hook client |
+| `realctx2-agy/` | The Antigravity (`agy`) memory-only plugin: `plugin.json`, `mcp_config.json`, `hooks.json`, generated skill, hook & MCP launchers |
 
 ## What was checked against the real harnesses
 

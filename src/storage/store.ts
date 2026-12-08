@@ -6,8 +6,8 @@
  * a unique name; Loro merges the data when the store loads.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
-import { join, relative } from "node:path";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
 import { type ContainerID, decodeImportBlobMeta, type ImportBatchDetail, LoroDoc, LoroMap, VersionVector } from "loro-crdt";
 import type { Config } from "../core/config.ts";
 import type { Clock, ScopeName } from "../core/types.ts";
@@ -694,7 +694,7 @@ export class ScopeStore {
       for (const op of change.ops) {
         if (op.container !== "cid:root-nodes:Map") continue;
         const content = op.content as { type?: string; key?: string; value?: unknown };
-        if (content.type !== "insert" || typeof content.key !== "string" || typeof content.value !== "string" || !content.value.startsWith("🦜:")) continue;
+        if (content.type !== "insert" || typeof content.key !== "string" || typeof content.value !== "string" || !content.value.startsWith("🦜:cid:")) continue;
         const cid = content.value.slice(content.value.indexOf(":") + 1);
         const current = nodes.get(content.key);
         if (!(current instanceof LoroMap) || current.id === cid) continue;
@@ -1020,7 +1020,14 @@ export class ScopeStore {
 
   /** Search git history for a deleted snapshot on which the stranded files apply cleanly. */
   private findBaseSnapshot(git: Git, root: string, stranded: Uint8Array[]): Uint8Array | null {
-    const rel = relative(root, this.snapshotsDir).split("\\").join("/");
+    const real = (p: string) => {
+      try {
+        return realpathSync(p);
+      } catch {
+        return resolve(p);
+      }
+    };
+    const rel = relative(real(root), real(this.snapshotsDir)).split("\\").join("/");
     const log = git.git(["log", "--diff-filter=D", "--name-only", "--format=%x00%H", "-n", "50", "--", rel], 20_000);
     if (log.code !== 0) return null;
     let tried = 0;

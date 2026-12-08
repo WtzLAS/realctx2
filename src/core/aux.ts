@@ -36,7 +36,7 @@ export const ROLE_DEFAULTS: Record<AuxRole, RoleSettings> = {
 /** Roles that only structure input they were handed never get tools, whatever the configuration says. */
 const TRANSCRIPT_ONLY = new Set<AuxRole>(["precip", "palim", "qemem.planner", "write.merge", "decision.emulate"]);
 
-export function roleSettings(cfg: Config, harness: "pi" | "claudeCode", task: AuxTask): RoleSettings {
+export function roleSettings(cfg: Config, harness: "pi" | "claudeCode" | "agy", task: AuxTask): RoleSettings {
   const base = ROLE_DEFAULTS[task.role];
   const h: AuxHarnessConfig = cfg.providers.aux[harness];
   const over = h.roles?.[task.role] ?? {};

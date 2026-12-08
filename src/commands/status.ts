@@ -366,6 +366,13 @@ export async function doctor(host: Host, io: CommandIO): Promise<void> {
     const m = /(\d+)\.(\d+)\.(\d+)/.exec(v.stdout);
     if (m && (Number(m[1]) < 2 || (Number(m[1]) === 2 && Number(m[2]) === 1 && Number(m[3]) < 259))) warn(`Claude Code ${m[0]} is older than 2.1.259: aux sessions use --permission-mode dontAsk instead of --permission-prompts none. Upgrading is recommended.`);
   }
+  if (host.adapter.harness === "agy") {
+    ok("Antigravity (agy) memory-only mode active (context engine disabled).");
+    const v = runSync("agy", ["--version"], host.project.cwd, 5000);
+    const m = /(\d+\.\d+\.\d+)/.exec(v.stdout);
+    if (m) ok(`agy CLI ${m[1]} detected for memory aux sessions.`);
+    else warn("agy CLI was not found on PATH: model-dependent memory aux tasks (ingest, maintain, thorough search) require `agy` on PATH.");
+  }
   const logs = listFiles(host.layout.logsDir).length;
   ok(`Logs: ${logs} file(s) in ${host.layout.logsDir}.`);
 

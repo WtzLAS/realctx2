@@ -1,7 +1,7 @@
 {
   "name": "realctx2",
   "version": "0.7.0",
-  "description": "Context and memory management for agent harnesses (pi, Claude Code)",
+  "description": "Context and memory management for agent harnesses (pi, Claude Code, Antigravity)",
   "type": "module",
   "license": "MIT",
   "engines": { "node": ">=22.5" },
@@ -10,10 +10,12 @@
   "bin": {
     "realctx2-worker": "./bin/realctx2-worker.js",
     "realctx2-hook": "./realctx2-claude/bin/realctx2-hook.cjs",
-    "realctx2-mcp": "./bin/realctx2-mcp.js"
+    "realctx2-mcp": "./bin/realctx2-mcp.js",
+    "realctx2-agy-hook": "./realctx2-agy/bin/realctx2-agy-hook.cjs",
+    "realctx2-agy-mcp": "./bin/realctx2-agy-mcp.js"
   },
-  "files": ["src", "dist", "bin", "realctx2-claude", "scripts", "docs", "README.md"],
-  "keywords": ["pi-package", "pi-extension", "memory", "context"],
+  "files": ["src", "dist", "bin", ".antigravity-plugin", "mcp_config.json", "hooks.json", "skills", "realctx2-claude", "realctx2-agy", "scripts", "docs", "README.md"],
+  "keywords": ["pi-package", "pi-extension", "antigravity", "agy", "memory", "context"],
   "pi": { "extensions": ["./src/index.ts"] },
   "scripts": {
     "build": "tsc -p tsconfig.build.json && node scripts/gen-skills.mjs",
@@ -22,8 +24,8 @@
     "prepare": "node scripts/prepare.mjs"
   },
   "dependencies": {
-    "loro-crdt": "^1.14.1",
-    "picomatch": "^4.0.2"
+    "loro-crdt": "^1.20.0",
+    "picomatch": "^4.0.7"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
@@ -38,10 +40,10 @@
     "@earendil-works/pi-tui": { "optional": true }
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.6.0",
-    "@types/node": "^22.19.0",
-    "@types/picomatch": "^4.0.0",
-    "typescript": "^5.9.0",
-    "vitest": "^4.1.0"
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@types/node": "^26.6.11",
+    "@types/picomatch": "^4.0.3",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
   }
 }

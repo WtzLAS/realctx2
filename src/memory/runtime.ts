@@ -37,7 +37,7 @@ export interface RuntimeOptions {
   telemetry?: Telemetry;
   clock?: Clock;
   sessionId?: string;
-  harness: "pi" | "claude-code" | "test" | "worker";
+  harness: "pi" | "claude-code" | "agy" | "test" | "worker";
   readOnly?: boolean;
   random?: () => number;
   project?: ProjectInfo;
