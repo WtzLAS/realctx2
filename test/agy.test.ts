@@ -14,7 +14,7 @@ import { loadAnySession } from "../src/adapters/sessions.ts";
 import { Layout } from "../src/core/config.ts";
 import { Host } from "../src/core/host.ts";
 import type { AuxTask } from "../src/core/types.ts";
-import { Instructions } from "../src/memory/instructions.ts";
+import { Instructions, parseInstructionFile } from "../src/memory/instructions.ts";
 import { MemoryWriter } from "../src/memory/write.ts";
 import { FakeAux, FakeDecision, world } from "./helpers/fakes.ts";
 import { cleanupTmp, commitAll, initRepo, testConfig, tmp, write } from "./helpers/fixtures.ts";
@@ -214,29 +214,33 @@ describe("Antigravity (agy) transcript & path events", () => {
     expect(cmd?.paths).toContain("src/a.ts");
   });
 
-  it("discovers GEMINI.md and .agents/rules/*.md instruction files", () => {
+  it("discovers GEMINI.md, .agents/rules/*.md, and @[label](path) Antigravity rule includes", () => {
     const repo = initRepo();
-    write(repo, "GEMINI.md", "# Rules\n- Always run tests.\n");
+    write(repo, "GEMINI.md", "# Rules\n- Always run tests.\n- See @[Database rules](./docs/db.md) and ignore @[web](https://example.com/a.md).\n");
+    write(repo, "docs/db.md", "# DB\n- Use migrations.\n");
     write(repo, ".agents/rules/db.md", "---\npaths:\n  - src/db/**\n---\n- Never drop tables.\n");
     commitAll(repo, "agy instructions");
     const w = world({ cwd: repo });
     const ins = new Instructions(w, new MemoryWriter(w));
-    const found = ins.discover().map((f) => ({ display: f.display, type: f.type, scope: f.scope }));
+    const discovered = ins.discover();
+    const found = discovered.map((f) => ({ display: f.display, type: f.type, scope: f.scope }));
     expect(found).toContainEqual({ display: "GEMINI.md", type: "agents", scope: "shared" });
     expect(found).toContainEqual({ display: ".agents/rules/db.md", type: "rules", scope: "shared" });
+    const parsed = parseInstructionFile(readFileSync(join(repo, "GEMINI.md"), "utf8"));
+    expect(parsed.imports.map((i) => i.target)).toEqual(["./docs/db.md"]);
     w.close();
   });
 });
 
 describe("Antigravity (agy) memory-only MCP server & hooks", () => {
-  it("exposes only the 5 memory tools (no intent) and injects memory-only prompt section at SessionStart", async () => {
+  it("exposes the 5 memory tools + command tool (no intent) and injects memory-only prompt section at SessionStart", async () => {
     const r = await rig();
     try {
       const init = await r.mcp("initialize", { protocolVersion: "2025-03-26" });
       expect(init.serverInfo.name).toBe("realctx2");
       const list = await r.mcp("tools/list");
       const names = list.tools.map((t: { name: string }) => t.name).sort();
-      expect(names).toEqual(["forget", "inspect", "recall", "remember", "search"]);
+      expect(names).toEqual(["command", "forget", "inspect", "recall", "remember", "search"]);
       expect(names).not.toContain("intent");
 
       const started = await r.hook("SessionStart");
@@ -246,6 +250,12 @@ describe("Antigravity (agy) memory-only MCP server & hooks", () => {
       expect(sys).toContain("Memory cards [m:…]");
       expect(sys).not.toContain("Intent stack");
       expect(sys).not.toContain("[t:…]");
+
+      // MCP `command` tool works in-process (outside terminal sandbox)
+      const doc = await r.mcp("tools/call", { name: "command", arguments: { line: "doctor" } });
+      expect(doc.isError).toBe(false);
+      expect(doc.content[0].text).toContain("realctx2 doctor:");
+      expect(doc.content[0].text).toContain("Antigravity (agy) memory-only mode active");
 
       // Context engine is disabled in memory-only mode
       expect(r.server.session!.host.memoryOnly).toBe(true);
@@ -323,19 +333,24 @@ describe("Antigravity (agy) memory-only MCP server & hooks", () => {
       });
       const readmeId = /\[m:([0-9a-z]{8})\]/.exec(rem3.content[0].text)![1]!;
 
-      expect(await r.hook("PreToolUse", { stepIdx: 4, toolCall: { id: "tc_3", name: "read_file", args: { Path: join(r.repo, "README.md") } } })).toEqual({ decision: "allow" });
+      // PostToolUse computes pathEventOf lazily even when PreToolUse did not run (narrowed matcher for read_file)
       const postTool = await r.hook("PostToolUse", { stepIdx: 4, toolCall: { id: "tc_3", name: "read_file", args: { Path: join(r.repo, "README.md") } } });
       expect(postTool).toBeNull();
 
       const postInv = await r.hook("PostInvocation", { invocationNum: 0 });
       expect(postInv?.injectSteps?.[0]?.systemMessage?.systemMessage).toContain(`[m:${readmeId}]`);
 
-      // Stop returns null (never blocks stop)
-      expect(await r.hook("Stop", { executionNum: 0, terminationReason: "NO_TOOL_CALL", fullyIdle: true })).toBeNull();
+      // Stop explicitly returns { decision: "allow" } (never "continue")
+      expect(await r.hook("Stop", { executionNum: 0, terminationReason: "NO_TOOL_CALL", fullyIdle: true })).toEqual({ decision: "allow" });
 
-      // Search via MCP finds stored memory
+      // Search via MCP queues deliveries, and Antigravity single-underscore MCP names (`mcp_realctx2_search` / `mcp_realctx2_realctx2_search`)
+      // are recognized by isOwn so PostToolUse drains deliveries and updates toolPrefix.
       const found = await r.mcp("tools/call", { name: "search", arguments: { query: "soft deletes deletedAt" } });
       expect(found.content[0].text).toContain(`[m:${hintId}]`);
+      expect(r.server.session!.deliveries.get("search")?.length).toBe(1);
+      await r.hook("PostToolUse", { stepIdx: 5, toolCall: { id: "tc_4", name: "mcp_realctx2_realctx2_search", args: { query: "soft deletes deletedAt" } } });
+      expect(r.server.session!.deliveries.get("search")?.length).toBe(0);
+      expect(r.server.session!.host.toolPrefix).toBe("mcp_realctx2_realctx2_");
 
       // Close session (flushes shared store) and verify a pi/generic Host reads the same memory + archived agy session!
       r.transcript.user("Check src/db/schema.ts please");
@@ -383,14 +398,63 @@ describe("Antigravity (agy) memory-only MCP server & hooks", () => {
       const preAllowed = await callHook("PreToolUse", { stepIdx: 1, toolCall: { id: "tc_ok", name: "read_file", args: { Path: join(r.repo, "src/db/schema.ts") } } });
       expect(preAllowed).toEqual({ decision: "allow" });
 
-      // Fail-open PreToolUse when no MCP server is registered must also return { decision: "allow" }
-      const noServerChild = exec(process.execPath, [AGY_HOOK, "PreToolUse"], { env: { ...process.env, REALCTX2_HOME: tmp("realctx2-empty-home-") }, cwd: r.repo });
+      // Fail-open PreToolUse and Stop when no MCP server is registered must return { decision: "allow" }
+      const emptyEnv = { ...process.env, REALCTX2_HOME: tmp("realctx2-empty-home-") };
+      const noServerChild = exec(process.execPath, [AGY_HOOK, "PreToolUse"], { env: emptyEnv, cwd: r.repo });
       noServerChild.child.stdin!.end(JSON.stringify({ conversationId: "missing", cwd: r.repo, toolCall: { id: "tc_miss", name: "read_file", args: { Path: join(r.repo, "README.md") } } }));
       expect(JSON.parse((await noServerChild).stdout)).toEqual({ decision: "allow" });
+
+      const noServerStop = exec(process.execPath, [AGY_HOOK, "Stop"], { env: emptyEnv, cwd: r.repo });
+      noServerStop.child.stdin!.end(JSON.stringify({ conversationId: "missing", cwd: r.repo, terminationReason: "NO_TOOL_CALL" }));
+      expect(JSON.parse((await noServerStop).stdout)).toEqual({ decision: "allow" });
 
       const cmd = await exec(process.execPath, [AGY_HOOK, "command", "--session", r.conversationId, "doctor"], { env, cwd: r.repo });
       expect(cmd.stdout).toContain("realctx2 doctor:");
       expect(cmd.stdout).toContain("Antigravity (agy) memory-only mode active");
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("keeps multiple concurrent conversations open in one AgyServer and evicts overlay entries when transcript omits tool_calls[].id", async () => {
+    const r = await rig();
+    try {
+      const convA = r.conversationId;
+      const convB = `${convA}-subagent`;
+      await r.hook("SessionStart", { conversationId: convA });
+      await r.hook("PreInvocation", { conversationId: convA, invocationNum: 0, lastUserInput: "Read schema" });
+      await r.hook("PostToolUse", {
+        conversationId: convA,
+        stepIdx: 1,
+        toolCall: { id: "toolu_real_1", name: "read_file", args: { Path: join(r.repo, "src/db/schema.ts") } },
+      });
+
+      // Interleaved subagent conversation must not tear down convA's session
+      await r.hook("SessionStart", { conversationId: convB });
+      await r.hook("PreInvocation", { conversationId: convB, invocationNum: 0, lastUserInput: "Subagent work" });
+      expect(r.server.session!.id).toBe(convB);
+
+      // Returning to convA preserves its prompt count and overlay without reopening
+      await r.hook("PostInvocation", { conversationId: convA, invocationNum: 0 });
+      expect(r.server.session!.id).toBe(convA);
+      expect(r.server.session!.prompts).toBe(1);
+
+      // Before transcript flush, overlay holds the 3 live entries
+      const beforeFlush = await r.server.session!.adapter.listEntries();
+      expect(beforeFlush.filter((e) => e.kind === "assistant").length).toBe(1);
+      expect(beforeFlush.filter((e) => e.kind === "toolResult").length).toBe(1);
+
+      // Antigravity writes transcript.jsonl WITHOUT tool_calls[].id
+      r.transcript.user("Read schema");
+      r.transcript.assistant("", [{ name: "read_file", args: { Path: JSON.stringify(join(r.repo, "src/db/schema.ts")) } }]);
+      r.transcript.toolResult("export const users = { deletedAt: null };");
+
+      // Overlay entries must evict cleanly with zero duplication and real tool output visible
+      const afterFlush = await r.server.session!.adapter.listEntries();
+      expect(afterFlush.filter((e) => e.kind === "user").length).toBe(1);
+      expect(afterFlush.filter((e) => e.kind === "assistant").length).toBe(1);
+      expect(afterFlush.filter((e) => e.kind === "toolResult").length).toBe(1);
+      expect(afterFlush.find((e) => e.kind === "toolResult")!.rawText).toContain("deletedAt");
     } finally {
       await r.close();
     }
@@ -404,10 +468,10 @@ describe("Antigravity (agy) aux runner & aux guard", () => {
     expect(agyEffortFor("high")).toBe("high");
     expect(agyEffortFor("max")).toBe("max");
 
-    const seen: Array<{ args: string[]; env: Record<string, string | undefined> }> = [];
+    const seen: Array<{ args: string[]; input: string; env: Record<string, string | undefined> }> = [];
     let attempt = 0;
     const spawn: SpawnFn = async (_cmd, args, opts) => {
-      seen.push({ args, env: opts.env });
+      seen.push({ args, input: opts.input, env: opts.env });
       attempt++;
       if (attempt === 1) {
         return { code: 0, stdout: JSON.stringify({ structured_output: { wrong: true }, usage: { input_tokens: 100, output_tokens: 20 } }), stderr: "", timedOut: false };
@@ -416,7 +480,7 @@ describe("Antigravity (agy) aux runner & aux guard", () => {
     };
 
     const cfg = testConfig({ providers: { aux: { agy: { model: "gemini-2.5-flash", thinking: "medium" } } } });
-    const runner = new AgyAuxRunner(cfg, { cwd: () => process.cwd(), root: () => null, memory: () => null, parentSocket: () => "/tmp/p.sock", spawn, version: () => "1.5.26" });
+    const runner = new AgyAuxRunner(cfg, { cwd: () => process.cwd(), root: () => null, memory: () => null, parentSocket: () => "/tmp/p.sock", parentSession: () => "conv-parent", spawn, version: () => "1.5.26" });
     expect(runner.available()).toBe(true);
 
     const task: AuxTask<{ ok: boolean; label: string }> = {
@@ -436,8 +500,15 @@ describe("Antigravity (agy) aux runner & aux guard", () => {
     expect(seen[0]!.args).toContain("--disable-slash-commands");
     expect(seen[0]!.args).toContain("--model");
     expect(seen[0]!.args).toContain("gemini-2.5-flash");
+    // All CLI flags precede `-p`, and the task data travels via stdin (not argv)
+    expect(seen[0]!.args.at(-2)).toBe("-p");
+    expect(seen[0]!.args.indexOf("--output-format")).toBeLessThan(seen[0]!.args.indexOf("-p"));
+    expect(seen[0]!.args.indexOf("--model")).toBeLessThan(seen[0]!.args.indexOf("-p"));
+    expect(seen[0]!.input).toContain("fact");
     expect(seen[0]!.env.REALCTX2_CHILD).toBe("1");
     expect(seen[0]!.env.REALCTX2_PARENT_SOCKET).toBe("/tmp/p.sock");
+    expect(seen[0]!.env.REALCTX2_PARENT_SESSION).toBe("conv-parent");
+    expect(seen[0]!.env.REALCTX2_AUX_TOOLS).toBe("none");
   });
 
   it("offers only read-only tools in aux mode and enforces aux bash guard on run_command", async () => {
@@ -483,6 +554,37 @@ describe("Antigravity (agy) aux runner & aux guard", () => {
       });
       nonBashAux.child.stdin!.end(JSON.stringify({ cwd: parent.repo, toolCall: { id: "t2", name: "read_file", args: { Path: join(parent.repo, "README.md") } } }));
       expect(JSON.parse((await nonBashAux).stdout)).toEqual({ decision: "allow" });
+
+      // Aux mode enforces REALCTX2_AUX_TOOLS=none, read-only, and blocks edits
+      const editAux = exec(process.execPath, [AGY_HOOK, "PreToolUse"], {
+        env: { ...process.env, REALCTX2_CHILD: "1", REALCTX2_PARENT_SOCKET: parent.server.socket } as NodeJS.ProcessEnv,
+        cwd: parent.repo,
+      });
+      editAux.child.stdin!.end(JSON.stringify({ cwd: parent.repo, toolCall: { id: "t3", name: "edit_file", args: { Path: join(parent.repo, "README.md") } } }));
+      expect(JSON.parse((await editAux).stdout)).toMatchObject({ decision: "deny" });
+
+      const readOnlyBash = exec(process.execPath, [AGY_HOOK, "PreToolUse"], {
+        env: { ...process.env, REALCTX2_CHILD: "1", REALCTX2_AUX_TOOLS: "read-only", REALCTX2_PARENT_SOCKET: parent.server.socket } as NodeJS.ProcessEnv,
+        cwd: parent.repo,
+      });
+      readOnlyBash.child.stdin!.end(JSON.stringify({ cwd: parent.repo, toolCall: { id: "t4", name: "run_command", args: { CommandLine: "git status" } } }));
+      expect(JSON.parse((await readOnlyBash).stdout)).toMatchObject({ decision: "deny" });
+
+      const noToolsAux = exec(process.execPath, [AGY_HOOK, "PreToolUse"], {
+        env: { ...process.env, REALCTX2_CHILD: "1", REALCTX2_AUX_TOOLS: "none", REALCTX2_PARENT_SOCKET: parent.server.socket } as NodeJS.ProcessEnv,
+        cwd: parent.repo,
+      });
+      noToolsAux.child.stdin!.end(JSON.stringify({ cwd: parent.repo, toolCall: { id: "t5", name: "read_file", args: { Path: join(parent.repo, "README.md") } } }));
+      expect(JSON.parse((await noToolsAux).stdout)).toMatchObject({ decision: "deny" });
+
+      // Aux MCP server exposes zero tools when REALCTX2_AUX_TOOLS=none
+      const noToolChild = await rig({ home: parent.home, repo: parent.repo, env: { REALCTX2_CHILD: "1", REALCTX2_AUX_TOOLS: "none", REALCTX2_PARENT_SOCKET: parent.server.socket } });
+      try {
+        const emptyList = await noToolChild.mcp("tools/list");
+        expect(emptyList.tools).toEqual([]);
+      } finally {
+        await noToolChild.close();
+      }
 
       const unreachable = await runAuxHook("git status", join(tmp("dead-sock-"), "missing.sock"));
       expect(unreachable).toMatchObject({ decision: "deny" });

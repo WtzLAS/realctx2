@@ -3,7 +3,7 @@
  * realctx2 hook & command client for Antigravity (agy).
  * Forwards Antigravity lifecycle hook JSON payloads over a local Unix socket to the
  * session's AgyServer (the plugin's MCP server) and prints strict protojson output.
- * On any error or timeout it prints {"decision":"allow"} for PreToolUse (and {} for
+ * On any error or timeout it prints {"decision":"allow"} for PreToolUse/Stop (and {} for
  * other hooks) and exits 0 so Antigravity carries on.
  *
  *   realctx2-agy-hook <HookEvent>                   hook JSON on stdin
@@ -88,7 +88,7 @@ function findServer(sessionId, cwd) {
   const regs = registrations();
   if (!regs.length) return null;
   if (sessionId) {
-    const exact = regs.find((r) => r.sessionId === sessionId);
+    const exact = regs.find((r) => r.sessionId === sessionId || (Array.isArray(r.sessionIds) && r.sessionIds.includes(sessionId)));
     if (exact) return exact;
   }
   const mine = ancestors(process.pid);
@@ -159,13 +159,20 @@ async function locate(sessionId, cwd, waitMs) {
   }
 }
 
+const EDIT_TOOLS = new Set(["edit_file", "write_file", "replace_file_content", "multi_replace_file_content", "write_to_file", "Edit", "MultiEdit", "Write", "NotebookEdit", "edit", "write"]);
+const BASH_TOOLS = new Set(["run_command", "Bash", "bash"]);
+
+function needsDecision(event) {
+  return event === "PreToolUse" || event === "Stop";
+}
+
 function fallbackFor(event) {
-  return event === "PreToolUse" ? '{"decision":"allow"}' : "{}";
+  return needsDecision(event) ? '{"decision":"allow"}' : "{}";
 }
 
 function writeHookResponse(event, res) {
   if (res && typeof res === "object" && !res.error) {
-    if (event === "PreToolUse" && (typeof res.decision !== "string" || !res.decision)) {
+    if (needsDecision(event) && (typeof res.decision !== "string" || !res.decision)) {
       process.stdout.write('{"decision":"allow"}');
       return;
     }
@@ -177,10 +184,10 @@ function writeHookResponse(event, res) {
 
 async function main() {
   const argv = process.argv.slice(2);
-  // Aux child sessions: stay silent except for enforcing aux Bash policy on run_command
+  // Aux child sessions: stay silent except enforcing aux tool/bash policy on PreToolUse
   if (process.env.REALCTX2_CHILD === "1") {
     const event = String(argv[0] || "");
-    if (event !== "PreToolUse" || !process.env.REALCTX2_PARENT_SOCKET) {
+    if (event !== "PreToolUse") {
       process.stdout.write(fallbackFor(event));
       return;
     }
@@ -191,7 +198,24 @@ async function main() {
       input = {};
     }
     const tool = String((input.toolCall && input.toolCall.name) || "");
-    if (tool !== "run_command" && tool !== "Bash" && tool !== "bash") {
+    const auxTools = process.env.REALCTX2_AUX_TOOLS || "";
+    if (auxTools === "none") {
+      process.stdout.write(JSON.stringify({ decision: "deny", reason: "Blocked by realctx2 aux policy: tools are disabled for this helper role." }));
+      return;
+    }
+    if (EDIT_TOOLS.has(tool)) {
+      process.stdout.write(JSON.stringify({ decision: "deny", reason: "Blocked by realctx2 aux policy: helper sessions cannot edit files." }));
+      return;
+    }
+    if (!BASH_TOOLS.has(tool)) {
+      process.stdout.write(fallbackFor(event));
+      return;
+    }
+    if (auxTools === "read-only") {
+      process.stdout.write(JSON.stringify({ decision: "deny", reason: "Blocked by realctx2 aux policy: shell commands are disabled for this helper role." }));
+      return;
+    }
+    if (!process.env.REALCTX2_PARENT_SOCKET) {
       process.stdout.write(fallbackFor(event));
       return;
     }
@@ -200,7 +224,13 @@ async function main() {
     const budget = Number(process.env.REALCTX2_HOOK_TIMEOUT_MS) || 0;
     const res = await ask(
       process.env.REALCTX2_PARENT_SOCKET,
-      { kind: "aux-bash", command, cwd: input.cwd || (input.workspacePaths && input.workspacePaths[0]) || process.cwd(), role: process.env.REALCTX2_AUX_ROLE || "aux" },
+      {
+        kind: "aux-bash",
+        command,
+        cwd: input.cwd || (input.workspacePaths && input.workspacePaths[0]) || process.cwd(),
+        role: process.env.REALCTX2_AUX_ROLE || "aux",
+        session: process.env.REALCTX2_PARENT_SESSION || undefined,
+      },
       budget || TIMEOUT_MS.PreToolUse,
     );
     if (res === undefined) {

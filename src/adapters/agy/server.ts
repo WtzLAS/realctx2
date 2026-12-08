@@ -34,6 +34,11 @@ import { AgyTranscriptReader } from "./transcript.ts";
 
 const COMMAND_WAIT_MS = 110_000;
 const NOTICE_CAP = 4000;
+const MAX_SESSIONS = 16;
+
+function needsDecision(event: string | undefined): boolean {
+  return event === "PreToolUse" || event === "Stop";
+}
 
 interface LongRun {
   name: string;
@@ -90,6 +95,7 @@ interface Session {
   events: Map<string, PathEvent | undefined>;
   deliveries: Map<string, PendingDelivery[][]>;
   prompts: number;
+  lastActiveAt: number;
 }
 
 type InjectedStep =
@@ -105,8 +111,10 @@ function makeInjectSteps(modelText: string | undefined, notice: string | undefin
 export class AgyServer {
   readonly layout: Layout;
   readonly aux: boolean;
-  session: Session | null = null;
   socket = "";
+  private readonly sessions = new Map<string, Session>();
+  private activeSessionId: string | null = null;
+  private syntheticSessionId: string | null = null;
   private readonly o: AgyServerOptions;
   private readonly env: NodeJS.ProcessEnv;
   private readonly now: () => Date;
@@ -150,6 +158,10 @@ export class AgyServer {
     });
   }
 
+  get session(): Session | null {
+    return (this.activeSessionId ? this.sessions.get(this.activeSessionId) : undefined) ?? this.sessions.values().next().value ?? null;
+  }
+
   get done(): Promise<void> {
     return this.mcp?.done ?? Promise.resolve();
   }
@@ -157,7 +169,7 @@ export class AgyServer {
   close(): Promise<void> {
     this.closing ??= (async () => {
       await this.queue.catch(() => undefined);
-      await this.closeSession(true);
+      for (const s of [...this.sessions.values()]) await this.closeSession(s, true);
       await new Promise<void>((resolve) => (this.net ? this.net.close(() => resolve()) : resolve()));
       if (this.registryFile) removeFile(this.registryFile);
       if (this.socket && process.platform !== "win32" && existsSync(this.socket)) removeFile(this.socket);
@@ -165,10 +177,10 @@ export class AgyServer {
     return this.closing;
   }
 
-  private async closeSession(spawnWorker: boolean): Promise<void> {
-    const s = this.session;
-    if (!s) return;
-    this.session = null;
+  private async closeSession(s: Session, spawnWorker: boolean): Promise<void> {
+    if (!this.sessions.delete(s.id)) return;
+    if (this.activeSessionId === s.id) this.activeSessionId = this.sessions.keys().next().value ?? null;
+    if (this.syntheticSessionId === s.id) this.syntheticSessionId = null;
     const run = this.long;
     if (run?.session === s) {
       run.abort.abort();
@@ -182,16 +194,36 @@ export class AgyServer {
     }
   }
 
-  private async open(input: AgyHookInput): Promise<Session | null> {
+  private writeRegistry(latestId: string, cwd: string): void {
+    if (!this.registryFile) return;
+    const reg = readJson<Record<string, unknown>>(this.registryFile, {});
+    writeJson(this.registryFile, { ...reg, sessionId: latestId, sessionIds: [...this.sessions.keys()], cwd }, 0o600);
+  }
+
+  private async open(input: AgyHookInput, opts: { synthetic?: boolean } = {}): Promise<Session | null> {
     const id = input.conversationId;
     if (!id) return this.session;
-    const cur = this.session;
-    if (cur && cur.id === id) {
-      if (input.transcriptPath) cur.adapter.transcriptPath = input.transcriptPath;
-      if (input.modelName) cur.adapter.model = input.modelName;
-      return cur;
+    const existing = this.sessions.get(id);
+    if (existing) {
+      if (input.transcriptPath) existing.adapter.transcriptPath = input.transcriptPath;
+      if (input.modelName) existing.adapter.model = input.modelName;
+      existing.lastActiveAt = this.now().getTime();
+      this.activeSessionId = id;
+      return existing;
     }
-    if (cur) await this.closeSession(true);
+    // Replace a temporary MCP-only fallback session once a real conversation arrives.
+    if (!opts.synthetic && this.syntheticSessionId) {
+      const syn = this.sessions.get(this.syntheticSessionId);
+      if (syn) await this.closeSession(syn, false);
+    }
+    if (this.sessions.size >= MAX_SESSIONS) {
+      let oldest: Session | null = null;
+      for (const s of this.sessions.values()) {
+        if (this.long?.session === s) continue;
+        if (!oldest || s.lastActiveAt < oldest.lastActiveAt) oldest = s;
+      }
+      if (oldest) await this.closeSession(oldest, true);
+    }
     const cwd = input.cwd || input.workspacePaths?.[0] || this.o.cwd || process.cwd();
     const log = new SessionLog(this.layout, id);
     if (log.exists()) log.load();
@@ -208,6 +240,7 @@ export class AgyServer {
             root: () => host?.project.root ?? null,
             memory: () => host?.memory ?? null,
             parentSocket: () => this.socket || null,
+            parentSession: () => id,
             spawn: this.o.spawn,
             version: this.o.agyVersion,
           },
@@ -229,20 +262,21 @@ export class AgyServer {
       loadSession: (s) => loadAnySession(this.layout, s),
       ...this.o.host,
     });
-    const session: Session = { id, cwd, host, adapter, log, events: new Map(), deliveries: new Map(), prompts: 0 };
-    this.session = session;
+    const session: Session = { id, cwd, host, adapter, log, events: new Map(), deliveries: new Map(), prompts: 0, lastActiveAt: this.now().getTime() };
+    this.sessions.set(id, session);
+    this.activeSessionId = id;
+    if (opts.synthetic) this.syntheticSessionId = id;
     await host.start();
-    if (this.registryFile) {
-      const reg = readJson<Record<string, unknown>>(this.registryFile, {});
-      writeJson(this.registryFile, { ...reg, sessionId: id, cwd }, 0o600);
-    }
+    this.writeRegistry(id, cwd);
     return session;
   }
 
   // ───────────── tools over MCP (memory-only)
   private mcpTools(): McpTool[] {
     if (this.aux) {
+      if (this.env.REALCTX2_AUX_TOOLS === "none") return [];
       const parent = this.env.REALCTX2_PARENT_SOCKET;
+      const parentSession = this.env.REALCTX2_PARENT_SESSION;
       return buildTools(() => null, this.cfg, { aux: true, memoryOnly: true }).map((def) => ({
         name: def.name,
         title: def.label,
@@ -251,12 +285,12 @@ export class AgyServer {
         readOnly: true,
         call: async (args) => {
           if (!parent) return { text: "The parent realctx2 session is not reachable.", isError: true };
-          const res = (await request(parent, { kind: "tool", name: def.key, params: args }, 60_000)) as { text?: string; isError?: boolean } | null;
+          const res = (await request(parent, { kind: "tool", name: def.key, params: args, session: parentSession }, 60_000)) as { text?: string; isError?: boolean } | null;
           return { text: res?.text ?? "No answer from the parent session.", isError: res?.isError === true || !res };
         },
       }));
     }
-    return buildTools(() => this.session?.host.env ?? null, this.cfg, { memoryOnly: true, displayPrefix: this.toolPrefix }).map((def) => ({
+    const memTools: McpTool[] = buildTools(() => this.session?.host.env ?? null, this.cfg, { memoryOnly: true, displayPrefix: this.toolPrefix }).map((def) => ({
       name: def.name,
       title: def.label,
       description: def.description,
@@ -264,10 +298,36 @@ export class AgyServer {
       readOnly: def.readOnly,
       call: (args) => this.serial(() => this.callTool(def.key as ToolKey, args, false)),
     }));
+    const commandTool: McpTool = {
+      name: "command",
+      title: "realctx2 command",
+      description:
+        "Run a /realctx2 memory management command (status, doctor, search, inspect, review, remember, forget, ingest, maintain, rules, paths, export, share, compact, reverify, calibrate, policy, pin, unpin, urgency, restore, git). Use when the user invokes /realctx2 or asks to inspect or manage realctx2 memory.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          line: { type: "string", description: "Subcommand and arguments (e.g. 'status', 'doctor', 'rules src/db')." },
+          session: { type: "string", description: "Optional conversation ID; defaults to the active session." },
+        },
+        required: ["line"],
+        additionalProperties: false,
+      },
+      readOnly: false,
+      call: async (args) => {
+        const line = typeof args.line === "string" ? args.line.trim() : "";
+        const session = typeof args.session === "string" && args.session ? args.session : undefined;
+        if (longCommand(line)) return { text: await this.longCommand(line, session, COMMAND_WAIT_MS) };
+        return { text: await this.serial(() => this.command(line, session)) };
+      },
+    };
+    return [...memTools, commandTool];
   }
 
-  private async callTool(key: ToolKey, params: Record<string, unknown>, aux: boolean): Promise<ToolResultPayload> {
-    const s = this.session ?? (await this.open({ conversationId: `agy-mcp-${process.pid}`, cwd: this.o.cwd ?? process.cwd() }));
+  private async callTool(key: ToolKey, params: Record<string, unknown>, aux: boolean, sessionId?: string): Promise<ToolResultPayload> {
+    const s =
+      (sessionId ? this.sessions.get(sessionId) : undefined) ??
+      this.session ??
+      (await this.open({ conversationId: `agy-mcp-${process.pid}`, cwd: this.o.cwd ?? process.cwd() }, { synthetic: true }));
     if (!s) return { text: "realctx2 has not started in this session.", isError: true };
     const def = s.host.tools({ aux }).find((t) => t.key === key);
     if (!def) return { text: `${key} is not available here.`, isError: true };
@@ -302,14 +362,16 @@ export class AgyServer {
     if (req.kind === "tool") {
       const key = String(req.name) as ToolKey;
       if (!AUX_TOOL_KEYS.includes(key)) return { text: `${key} is not available to helper sessions.`, isError: true };
-      const res = await this.callTool(key, (req.params ?? {}) as Record<string, unknown>, true);
+      const sessionId = typeof req.session === "string" && req.session ? req.session : undefined;
+      const res = await this.callTool(key, (req.params ?? {}) as Record<string, unknown>, true, sessionId);
       return { text: res.text, isError: res.isError === true };
     }
     if (req.kind === "aux-bash") {
       const command = typeof req.command === "string" ? req.command : "";
-      const cwd = typeof req.cwd === "string" && req.cwd ? req.cwd : (this.session?.cwd ?? this.o.cwd ?? process.cwd());
+      const sessionId = typeof req.session === "string" && req.session ? req.session : undefined;
+      const s = (sessionId ? this.sessions.get(sessionId) : undefined) ?? this.session;
+      const cwd = typeof req.cwd === "string" && req.cwd ? req.cwd : (s?.cwd ?? this.o.cwd ?? process.cwd());
       const role = typeof req.role === "string" && req.role ? req.role : "aux";
-      const s = this.session;
       const cfg = s?.host.cfg ?? this.cfg;
       const root = s?.host.project.root ?? null;
       const memory = s?.host.memory ?? null;
@@ -318,7 +380,7 @@ export class AgyServer {
       memory?.noteAuxBlocked(role, command, reason);
       return { decision: "deny", reason: `Blocked by realctx2 aux policy: ${reason}` };
     }
-    if (req.kind === "ping") return { ok: true, session: this.session?.id ?? null };
+    if (req.kind === "ping") return { ok: true, session: this.session?.id ?? null, sessions: [...this.sessions.keys()] };
     return null;
   }
 
@@ -328,7 +390,7 @@ export class AgyServer {
     } catch {
       // nothing left to do
     }
-    return event === "PreToolUse" ? { decision: "allow" } : null;
+    return needsDecision(event) ? { decision: "allow" } : null;
   }
 
   async command(line: string, sessionId?: string): Promise<string> {
@@ -338,7 +400,8 @@ export class AgyServer {
   }
 
   private async sessionFor(sessionId?: string): Promise<Session | null> {
-    return this.session ?? (sessionId ? await this.open({ conversationId: sessionId }) : null);
+    if (sessionId) return this.sessions.get(sessionId) ?? (await this.open({ conversationId: sessionId }));
+    return this.session;
   }
 
   async longCommand(line: string, sessionId: string | undefined, waitMs = COMMAND_WAIT_MS): Promise<string> {
@@ -392,30 +455,42 @@ export class AgyServer {
   }
 
   // ───────────── Antigravity hooks
-  private isOwn(toolName: string): ToolKey | null {
+  private matchOwnName(toolName: string, base: string): string | null {
+    if (toolName === base) return "";
+    const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    // Match Antigravity (`mcp_realctx2_<tool>`, `mcp_realctx2_realctx2_<tool>`, `mcp_<plugin>_realctx2_<tool>`),
+    // Claude (`mcp__...realctx2__<tool>`), and direct (`realctx2_<tool>`, `realctx2:<tool>`) prefixes.
+    const m = new RegExp(`^(?:mcp_+)?(?:[A-Za-z0-9_-]*realctx2[_:./]+)+${escaped}$`).exec(toolName);
+    return m ? toolName.slice(0, toolName.length - base.length) : null;
+  }
+
+  private updateToolPrefix(prefix: string): void {
+    if (!prefix || prefix === this.toolPrefix) return;
+    this.toolPrefix = prefix;
+    for (const s of this.sessions.values()) s.host.toolPrefix = prefix;
+  }
+
+  private classifyOwn(toolName: string): { key: ToolKey | null; own: boolean } {
     const names = toolNames(this.cfg);
-    const keys = Object.keys(names) as ToolKey[];
-    // Match exact tool name or MCP-namespaced variants (`mcp__...realctx2__<tool>`, `realctx2_<tool>`, `realctx2:<tool>`)
-    for (const k of keys) {
-      const n = names[k];
-      if (toolName === n) return k;
-      const m = new RegExp(`^(?:mcp__[A-Za-z0-9_-]*realctx2__|realctx2[:_]+)${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`).exec(toolName);
-      if (m) {
-        const prefix = toolName.slice(0, toolName.length - n.length);
-        if (prefix !== this.toolPrefix) {
-          this.toolPrefix = prefix;
-          if (this.session) this.session.host.toolPrefix = prefix;
-        }
-        return k;
+    for (const k of Object.keys(names) as ToolKey[]) {
+      const prefix = this.matchOwnName(toolName, names[k]);
+      if (prefix !== null) {
+        this.updateToolPrefix(prefix);
+        return { key: k, own: true };
       }
     }
-    return null;
+    const cmdPrefix = this.matchOwnName(toolName, "command");
+    if (cmdPrefix !== null) {
+      this.updateToolPrefix(cmdPrefix);
+      return { key: null, own: true };
+    }
+    return { key: null, own: false };
   }
 
   async hook(input: AgyHookInput): Promise<Record<string, unknown> | null> {
     const event = input.hookEventName ?? "";
     const s = await this.open(input);
-    if (!s) return event === "PreToolUse" ? { decision: "allow" } : null;
+    if (!s) return needsDecision(event) ? { decision: "allow" } : null;
     const { host, adapter } = s;
     const engine = host.engine;
     const mem = host.memory;
@@ -447,7 +522,7 @@ export class AgyServer {
         const id = input.toolCall?.id ?? `step_${input.stepIdx ?? 0}`;
         const name = input.toolCall?.name ?? "";
         const args = input.toolCall?.args ?? {};
-        const own = this.isOwn(name) !== null;
+        const { own } = this.classifyOwn(name);
         const pathEvent = own || !mem ? undefined : pathEventOf(name, args, { cwd: input.cwd ?? s.cwd, rel });
         if (s.events.size > 500) s.events.clear();
         s.events.set(id, pathEvent);
@@ -462,13 +537,16 @@ export class AgyServer {
       case "PostToolUse": {
         const id = input.toolCall?.id ?? `step_${input.stepIdx ?? 0}`;
         const name = input.toolCall?.name ?? "";
+        const args = input.toolCall?.args ?? {};
         const failed = Boolean(input.error);
-        const key = this.isOwn(name);
+        const { key, own } = this.classifyOwn(name);
         const deliveries = key && !failed ? s.deliveries.get(key)?.shift() : undefined;
-        const pathEvent = s.events.get(id);
+        const hadPre = s.events.has(id);
+        const pathEvent = hadPre ? s.events.get(id) : own || !mem ? undefined : pathEventOf(name, args, { cwd: input.cwd ?? s.cwd, rel });
         s.events.delete(id);
+        if (!hadPre) adapter.noteToolCall(id, name, args);
         const text = failed ? (input.error ?? "") : "";
-        const patch = await engine.onToolResult({ toolCallId: id, toolName: name, text, isError: failed, event: pathEvent, own: key !== null, deliveries });
+        const patch = await engine.onToolResult({ toolCallId: id, toolName: name, text, isError: failed, event: pathEvent, own, deliveries });
         adapter.noteToolResult(id, name, patch?.text ?? text, failed);
         // Antigravity's PostToolUse only supports overwriteResult (which replaces the entire tool output),
         // so path-memory blocks are queued into the outbox and injected via PostInvocation / next PreInvocation.
@@ -489,8 +567,8 @@ export class AgyServer {
         adapter.noteStop();
         await adapter.commit(await engine.onTurnEnd());
         host.noteSettled();
-        // Never emit decision: "continue" — allow the agent to finish cleanly.
-        return null;
+        // Never emit decision: "continue" — explicitly allow the agent to finish cleanly.
+        return { decision: "allow" };
       }
 
       default:

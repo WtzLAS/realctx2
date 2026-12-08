@@ -78,6 +78,7 @@ export interface AgyAuxEnv {
   root(): string | null;
   memory(): MemoryRuntime | null;
   parentSocket(): string | null;
+  parentSession?(): string | null;
   spawn?: SpawnFn;
   version?(): string | null;
   binary?: string;
@@ -126,15 +127,19 @@ export class AgyAuxRunner implements AuxSessionRunner {
 
   /** Command line for one `agy -p` aux session. Exposed for tests. */
   args(task: AuxTask, settings: RoleSettings, prompt: string, timeoutMs: number): { args: string[]; env: Record<string, string> } {
-    const env: Record<string, string> = { REALCTX2_CHILD: "1", REALCTX2_AUX_ROLE: task.role };
+    const env: Record<string, string> = { REALCTX2_CHILD: "1", REALCTX2_AUX_ROLE: task.role, REALCTX2_AUX_TOOLS: settings.tools };
     const socket = this.env.parentSocket();
     if (socket) env.REALCTX2_PARENT_SOCKET = socket;
+    const parentSession = this.env.parentSession?.();
+    if (parentSession) env.REALCTX2_PARENT_SESSION = parentSession;
     const secs = Math.max(5, Math.ceil(timeoutMs / 1000));
-    const args = ["-p", prompt, "--output-format", "json", "--json-schema", JSON.stringify(task.schema), "--disable-slash-commands", "--mode", "plan", "--print-timeout", `${secs}s`];
+    // All CLI flags precede `-p` so Go flag parsing never stops early at the prompt argument.
+    const args = ["--output-format", "json", "--json-schema", JSON.stringify(task.schema), "--disable-slash-commands", "--mode", "plan", "--print-timeout", `${secs}s`];
     if (settings.model) args.push("--model", settings.model);
     const effort = agyEffortFor(settings.thinking);
     if (effort) args.push("--effort", effort);
     if (settings.tools !== "none") args.push("--sandbox");
+    args.push("-p", prompt);
     return { args, env };
   }
 
@@ -176,7 +181,8 @@ export class AgyAuxRunner implements AuxSessionRunner {
     const cwd = this.env.root() ?? this.env.cwd();
     const before = withTools ? gitStatusSnapshot(this.env.root()) : null;
     const deadline = Date.now() + settings.timeoutMs;
-    let body = `${system}\n\n${prompt.user}`;
+    // Keep `-p` concise and stream the potentially large task data over stdin to avoid OS ARG_MAX limits.
+    let instruction = system;
 
     for (let attempt = 0; attempt < 2 && out.output === null; attempt++) {
       const left = deadline - Date.now();
@@ -184,8 +190,8 @@ export class AgyAuxRunner implements AuxSessionRunner {
         out.error = "timeout";
         break;
       }
-      const { args, env } = this.args(task as AuxTask, settings, body, left);
-      const res = await (this.env.spawn ?? spawnAgy)(this.env.binary ?? "agy", args, { input: "", env: { ...process.env, ...env }, cwd, timeoutMs: left, signal: task.signal });
+      const { args, env } = this.args(task as AuxTask, settings, instruction, left);
+      const res = await (this.env.spawn ?? spawnAgy)(this.env.binary ?? "agy", args, { input: prompt.user, env: { ...process.env, ...env }, cwd, timeoutMs: left, signal: task.signal });
       if (res.timedOut) {
         out.error = "timeout";
         break;
@@ -220,7 +226,7 @@ export class AgyAuxRunner implements AuxSessionRunner {
       }
       out.error = `invalid output: ${problems.join("; ")}`;
       if (json.is_error === true) break;
-      body = `${system}\n\n${prompt.user}\n\nYour previous answer did not match the required schema (${problems.join("; ")}). Return a corrected result.`;
+      instruction = `${system}\n\nYour previous answer did not match the required schema (${problems.join("; ")}). Return a corrected result.`;
     }
     if (before) {
       const after = gitStatusSnapshot(this.env.root());

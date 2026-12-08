@@ -16,7 +16,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "*",
+        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|run_command|Edit|MultiEdit|Write|NotebookEdit|Bash|bash|edit|write",
         "hooks": [
           {
             "type": "command",

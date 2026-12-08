@@ -20,6 +20,41 @@ function makeEntry(e: Partial<EntryView> & Pick<EntryView, "id" | "kind" | "role
   return { text: e.rawText, omitted: false, edited: false, tokens, rawTokens: tokens, rawToolCalls: e.toolCalls, ...e };
 }
 
+function stableValue(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(stableValue);
+  if (v && typeof v === "object") {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(v as Record<string, unknown>).sort()) out[k] = stableValue((v as Record<string, unknown>)[k]);
+    return out;
+  }
+  return v;
+}
+
+const userSig = (text: string) => `user:${text.trim()}`;
+const callSig = (name: string, args: Record<string, unknown>) => `call:${name}:${JSON.stringify(stableValue(args))}`;
+const resultSig = (name: string) => `res:${name}`;
+
+function transcriptCounts(entries: EntryView[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  const bump = (k: string) => counts.set(k, (counts.get(k) ?? 0) + 1);
+  for (const e of entries) {
+    if (e.kind === "user") bump(userSig(e.rawText));
+    else if (e.kind === "assistant" && e.toolCalls) {
+      for (const c of e.toolCalls) bump(callSig(c.name, c.args));
+    } else if (e.kind === "toolResult" && e.toolName) {
+      bump(resultSig(e.toolName));
+    }
+  }
+  return counts;
+}
+
+interface OverlayItem {
+  entry: EntryView;
+  matchKey?: string;
+  minCount?: number;
+  callMarks?: Array<{ id: string; key: string; minCount: number }>;
+}
+
 export interface AgyAdapterOptions {
   reader: AgyTranscriptReader;
   aux: (env: { cfg: Config; telemetry: Telemetry }) => AuxSessionRunner;
@@ -36,8 +71,8 @@ export class AgyAdapter implements HarnessAdapter {
   outbox: string[] = [];
   /** User-facing notices (rendered inline via `metadata.user_markdown`). */
   notices: string[] = [];
-  private overlay: EntryView[] = [];
-  private batch: EntryView | null = null;
+  private overlay: OverlayItem[] = [];
+  private batch: OverlayItem | null = null;
   private promptSeq = 0;
   private readonly o: AgyAdapterOptions;
   private cfg: Config | null = null;
@@ -59,23 +94,48 @@ export class AgyAdapter implements HarnessAdapter {
     return this.o.now().toISOString();
   }
 
+  private currentCounts(): Map<string, number> {
+    return transcriptCounts(this.o.reader.read(this.transcriptPath).entries);
+  }
+
+  private overlayCount(key: string): number {
+    let n = 0;
+    for (const o of this.overlay) {
+      if (o.matchKey === key) n++;
+      if (o.callMarks) for (const cm of o.callMarks) if (cm.key === key) n++;
+    }
+    return n;
+  }
+
   noteUser(text: string): void {
     this.batch = null;
     this.promptSeq++;
-    this.overlay.push(makeEntry({ id: agyUserId(`live_${this.promptSeq}_${randomId8()}`), kind: "user", role: "user", rawText: text, timestamp: this.stamp() }));
+    const key = userSig(text);
+    const minCount = (this.currentCounts().get(key) ?? 0) + this.overlayCount(key) + 1;
+    this.overlay.push({
+      entry: makeEntry({ id: agyUserId(`live_${this.promptSeq}_${randomId8()}`), kind: "user", role: "user", rawText: text, timestamp: this.stamp() }),
+      matchKey: key,
+      minCount,
+    });
   }
 
   noteToolCall(toolCallId: string, name: string, args: Record<string, unknown>): void {
     const id = toolCallId || `call_${randomId8()}`;
     const call: ToolCallView = { id, name, args };
+    const key = callSig(name, args);
+    const minCount = (this.currentCounts().get(key) ?? 0) + this.overlayCount(key) + 1;
     if (this.batch) {
-      if (!this.batch.toolCalls!.some((c) => c.id === id)) {
-        const calls = [...this.batch.toolCalls!, call];
-        Object.assign(this.batch, makeEntry({ ...this.batch, toolCalls: calls }));
+      if (!this.batch.entry.toolCalls!.some((c) => c.id === id)) {
+        const calls = [...this.batch.entry.toolCalls!, call];
+        Object.assign(this.batch.entry, makeEntry({ ...this.batch.entry, toolCalls: calls }));
+        this.batch.callMarks!.push({ id, key, minCount });
       }
       return;
     }
-    this.batch = makeEntry({ id: agyAssistantId(`live_${id}`), kind: "assistant", role: "assistant", rawText: "", timestamp: this.stamp(), toolCalls: [call] });
+    this.batch = {
+      entry: makeEntry({ id: agyAssistantId(`live_${id}`), kind: "assistant", role: "assistant", rawText: "", timestamp: this.stamp(), toolCalls: [call] }),
+      callMarks: [{ id, key, minCount }],
+    };
     this.overlay.push(this.batch);
   }
 
@@ -83,9 +143,14 @@ export class AgyAdapter implements HarnessAdapter {
     const callId = toolCallId || `call_${randomId8()}`;
     const id = agyResultId(callId);
     const fresh = makeEntry({ id, kind: "toolResult", role: "tool", rawText: text, timestamp: this.stamp(), toolCallId: callId, toolName: name, isError });
-    const at = this.overlay.findIndex((e) => e.id === id);
-    if (at >= 0) this.overlay[at] = fresh;
-    else this.overlay.push(fresh);
+    const at = this.overlay.findIndex((o) => o.entry.id === id);
+    if (at >= 0) {
+      this.overlay[at]!.entry = fresh;
+      return;
+    }
+    const key = name ? resultSig(name) : undefined;
+    const minCount = key ? (this.currentCounts().get(key) ?? 0) + this.overlayCount(key) + 1 : undefined;
+    this.overlay.push({ entry: fresh, matchKey: key, minCount });
   }
 
   endRound(): void {
@@ -101,14 +166,29 @@ export class AgyAdapter implements HarnessAdapter {
     if (t.lastModel && this.model === "auto") this.model = t.lastModel;
     const ids = new Set(t.entries.map((e) => e.id));
     const calls = new Set(t.entries.flatMap((e) => (e.toolCalls ?? []).map((c) => c.id)));
-    const prompts = new Set(t.entries.filter((e) => e.kind === "user").map((e) => e.rawText.trim()));
+    const counts = transcriptCounts(t.entries);
     this.overlay = this.overlay.filter((o) => {
-      if (ids.has(o.id)) return false;
-      if (o.kind === "assistant" && o.toolCalls?.some((c) => calls.has(c.id))) return false;
-      if (o.kind === "user" && prompts.has(o.rawText.trim()) && o !== this.overlay.at(-1)) return false;
+      if (ids.has(o.entry.id)) {
+        if (this.batch === o) this.batch = null;
+        return false;
+      }
+      if (o.callMarks) {
+        const remaining = o.callMarks.filter((cm) => !calls.has(cm.id) && (counts.get(cm.key) ?? 0) < cm.minCount);
+        if (!remaining.length) {
+          if (this.batch === o) this.batch = null;
+          return false;
+        }
+        if (remaining.length !== o.callMarks.length) {
+          const keepIds = new Set(remaining.map((r) => r.id));
+          o.callMarks = remaining;
+          Object.assign(o.entry, makeEntry({ ...o.entry, toolCalls: o.entry.toolCalls?.filter((c) => keepIds.has(c.id)) }));
+        }
+        return true;
+      }
+      if (o.matchKey && o.minCount !== undefined && (counts.get(o.matchKey) ?? 0) >= o.minCount) return false;
       return true;
     });
-    const entries = [...t.entries, ...this.overlay];
+    const entries = [...t.entries, ...this.overlay.map((o) => o.entry)];
     const index = new Map(entries.map((e, i) => [e.id, i]));
     const placed: Array<{ at: number; seq: number; e: EntryView }> = [];
     this.log.messages.forEach((m, seq) => {

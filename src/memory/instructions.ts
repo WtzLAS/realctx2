@@ -207,9 +207,13 @@ export function parseInstructionFile(content: string): Parsed {
         continue;
       }
       if (/^<!--.*-->$/.test(line)) continue;
-      // @path imports (Claude Code syntax), outside code spans and fenced blocks
+      // @path (Claude Code) and @[label](path) (Antigravity) includes, outside code spans and fenced blocks
       const noSpans = raw.replace(/`[^`]*`/g, " ");
       for (const m of noSpans.matchAll(/(?:^|[\s(])@((?:~\/|\.{1,2}\/|\/)?[\w.-]+(?:\/[\w.@-]+)*\.[A-Za-z0-9]{1,8}|(?:~\/|\.{1,2}\/)[\w.@/-]+)/g)) imports.push({ line: i + 1, target: m[1]!, text: raw.trim() });
+      for (const m of noSpans.matchAll(/@\[[^\]]*\]\(([^)\s]+)\)/g)) {
+        const target = m[1]!.trim();
+        if (target && !/^https?:\/\//i.test(target)) imports.push({ line: i + 1, target, text: raw.trim() });
+      }
     }
     contentLines.push(i + 1);
   }
