@@ -16,7 +16,7 @@ Context and memory management for agent harnesses, implemented from
 
 ## Requirements
 
-- Node 22.18 or newer, or Bun. Built and tested against pi 1.8, Claude Code 2.1, and Antigravity
+- Node 22.18 or newer, or Bun. Built and tested against pi 1.10, Claude Code 2.1, and Antigravity
   (`agy`) 1.5. (Node 22.5 is enough for `node:sqlite`; running from source without a build needs
   Node's type stripping, which is on by default from 22.18 and behind a flag from 22.6.)
 - git, for the shared scope and path tracking. Projects outside git get the global scope and
