@@ -324,11 +324,10 @@ export class AgyServer {
   }
 
   private async callTool(key: ToolKey, params: Record<string, unknown>, aux: boolean, sessionId?: string): Promise<ToolResultPayload> {
-    const s =
-      (sessionId ? this.sessions.get(sessionId) : undefined) ??
-      this.session ??
-      (await this.open({ conversationId: `agy-mcp-${process.pid}`, cwd: this.o.cwd ?? process.cwd() }, { synthetic: true }));
-    if (!s) return { text: "realctx2 has not started in this session.", isError: true };
+    const s = this.sessionFor(sessionId) ?? (!sessionId && !aux
+      ? await this.open({ conversationId: `agy-mcp-${process.pid}`, cwd: this.o.cwd ?? process.cwd() }, { synthetic: true })
+      : null);
+    if (!s) return { text: this.unavailable(sessionId), isError: true };
     const def = s.host.tools({ aux }).find((t) => t.key === key);
     if (!def) return { text: `${key} is not available here.`, isError: true };
     const res = await def.execute(params, { aux });
@@ -369,7 +368,8 @@ export class AgyServer {
     if (req.kind === "aux-bash") {
       const command = typeof req.command === "string" ? req.command : "";
       const sessionId = typeof req.session === "string" && req.session ? req.session : undefined;
-      const s = (sessionId ? this.sessions.get(sessionId) : undefined) ?? this.session;
+      const s = this.sessionFor(sessionId);
+      if (sessionId && !s) return { decision: "deny", reason: this.unavailable(sessionId) };
       const cwd = typeof req.cwd === "string" && req.cwd ? req.cwd : (s?.cwd ?? this.o.cwd ?? process.cwd());
       const role = typeof req.role === "string" && req.role ? req.role : "aux";
       const cfg = s?.host.cfg ?? this.cfg;
@@ -394,14 +394,18 @@ export class AgyServer {
   }
 
   async command(line: string, sessionId?: string): Promise<string> {
-    const s = await this.sessionFor(sessionId);
-    if (!s) return "realctx2 has not started in this session yet.";
+    const s = this.sessionFor(sessionId);
+    if (!s) return this.unavailable(sessionId);
     return this.runIn(s, line);
   }
 
-  private async sessionFor(sessionId?: string): Promise<Session | null> {
-    if (sessionId) return this.sessions.get(sessionId) ?? (await this.open({ conversationId: sessionId }));
-    return this.session;
+  /** Only hook events can establish real conversations. Explicit IDs never change focus. */
+  private sessionFor(sessionId?: string): Session | null {
+    return sessionId ? this.sessions.get(sessionId) ?? null : this.session;
+  }
+
+  private unavailable(sessionId?: string): string {
+    return sessionId ? "The requested realctx2 conversation is not open." : "realctx2 has not started in this session yet.";
   }
 
   async longCommand(line: string, sessionId: string | undefined, waitMs = COMMAND_WAIT_MS): Promise<string> {
@@ -410,10 +414,8 @@ export class AgyServer {
       const r = this.long;
       return r ? `realctx2 is still running /realctx2 ${r.name} (started ${Math.max(0, Math.round((this.now().getTime() - r.startedAt) / 1000))} s ago). Run /realctx2 ${name} again when it has finished.` : null;
     };
-    const before = busy();
-    if (before) return before;
-    const s = await this.serial(() => this.sessionFor(sessionId));
-    if (!s) return "realctx2 has not started in this session yet.";
+    const s = await this.serial(async () => this.sessionFor(sessionId));
+    if (!s) return this.unavailable(sessionId);
     const after = busy();
     if (after) return after;
     const abort = new AbortController();
@@ -429,7 +431,7 @@ export class AgyServer {
     if (text !== undefined) return text;
     void done.then(
       (out) => {
-        if (this.session !== s || abort.signal.aborted) return;
+        if (this.sessions.get(s.id) !== s || abort.signal.aborted) return;
         const body = out.trim() || "(no output)";
         s.adapter.notices.push(`/realctx2 ${name} finished:\n${body.length > NOTICE_CAP ? `${body.slice(0, NOTICE_CAP - 20)}\n[… cut]` : body}`);
       },

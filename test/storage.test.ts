@@ -1,11 +1,14 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { LoroDoc, LoroMap } from "loro-crdt";
 import { afterAll, describe, expect, it } from "vitest";
+import { MemoryGraph } from "../src/memory/graph.ts";
 import { MemoryRuntime } from "../src/memory/runtime.ts";
 import { ScopeDoc } from "../src/storage/schema.ts";
 import type { ScopeStore } from "../src/storage/store.ts";
 import { tryLock } from "../src/util/fs.ts";
+import { Git } from "../src/util/git.ts";
+import { sha256 } from "../src/util/text.ts";
 import { world } from "./helpers/fakes.ts";
 import { cleanupTmp, commitAll, copyDir, git, initRepo, listTree, mergeDirs, node, openStore, rng, sharedStore, stateOf, testConfig, tmp, treeContains } from "./helpers/fixtures.ts";
 
@@ -270,6 +273,9 @@ describe("store files", () => {
     const capped = openStore(dir, {}, { home: join(dir, "..", ".home"), cfg });
     expect(capped.sd.getNode("aaaaaaaa")).toBeNull();
     expect(capped.problems.some((p) => /over the 2000-byte cap/.test(p.problem))).toBe(true);
+    expect(capped.compact()).toBeNull();
+    expect(capped.updateFiles()).toEqual(s.updateFiles());
+    expect(openStore(dir).sd.getNode("aaaaaaaa")!.text).toHaveLength(6000);
   });
 
   it("leaves the store unloaded when files are LFS pointers and git-lfs cannot fetch them", () => {
@@ -293,6 +299,8 @@ describe("store files", () => {
     writeFileSync(join(dir2, "updates", "20261121T000000000Z-999-deadbeef.loro"), "version https://git-lfs.github.com/spec/v1\noid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 12345\n");
     expect(live.refresh()).toBe(false);
     expect(live.problems.some((p) => /git lfs pull/.test(p.problem))).toBe(true);
+    expect(live.compact()).toBeNull();
+    expect(live.updateFiles()).toHaveLength(2);
   });
 
   it("reuses a released PeerID only when the document still contains its operations", () => {
@@ -368,6 +376,81 @@ describe("convergence through file exchange only (§12.1)", () => {
 });
 
 describe("compaction (§7.7)", () => {
+  it("refuses to compact unreadable inputs even when their filenames are already known", () => {
+    const s = openStore(join(tmp(), "store"));
+    s.sd.insertNode(node({ id: "aaaaaaaa" }));
+    s.commit();
+    const update = s.flush().file!;
+    const original = readFileSync(update);
+    for (const bad of ["", "not a Loro update"]) {
+      writeFileSync(update, bad);
+      expect(s.compact()).toBeNull();
+      expect(readFileSync(update, "utf8")).toBe(bad);
+      expect(s.liveSnapshots()).toEqual([]);
+    }
+    writeFileSync(update, original);
+    const snap = s.compact()!.file!;
+    const manifest = snap.replace(/\.loro$/, ".json");
+    const json = readFileSync(manifest);
+    writeFileSync(manifest, "{");
+    expect(s.compact()).toBeNull();
+    writeFileSync(manifest, json);
+    writeFileSync(snap, "");
+    expect(s.compact()).toBeNull();
+    expect(readFileSync(manifest)).toEqual(json);
+  });
+
+  it("verifies a manifest's coverage against the actual update before deleting it", () => {
+    const dir = join(tmp(), "store");
+    const s = openStore(dir);
+    s.sd.insertNode(node({ id: "aaaaaaaa" }));
+    s.commit();
+    const path = s.flush().file!;
+    const original = readFileSync(path);
+    s.compact();
+    // A stale manifest still covers this filename, but not its replacement's operations.
+    const other = openStore(join(tmp(), "other"));
+    other.sd.insertNode(node({ id: "bbbbbbbb" }));
+    other.commit();
+    const foreign = readFileSync(other.flush().file!);
+    writeFileSync(path, foreign);
+    const reopened = openStore(dir);
+    expect(reopened.compact()).toBeNull();
+    expect(readFileSync(path)).toEqual(foreign);
+    // A genuine duplicate left by an interrupted compaction can be cleaned up.
+    writeFileSync(path, original);
+    expect(reopened.compact()?.kind).toBe("snapshot");
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it("retains corrupt blobs rather than treating them as stranded history", () => {
+    const dir = join(tmp(), "store");
+    const s = openStore(dir);
+    s.sd.insertNode(node({ id: "aaaaaaaa" }));
+    s.commit();
+    const path = s.flush().file!;
+    writeFileSync(path, "corrupt");
+    const reopened = openStore(dir);
+    expect(reopened.compact()).toBeNull();
+    expect(reopened.problems.some((p) => /corrupt/.test(p.problem))).toBe(true);
+    expect(readFileSync(path, "utf8")).toBe("corrupt");
+  });
+
+  it("keeps oversized writes recoverable when neither an update nor a snapshot fits", () => {
+    const dir = join(tmp(), "store");
+    const cfg = testConfig({ storage: { maxUpdateBytes: 32, maxSnapshotBytes: 64 } });
+    const s = openStore(dir, { cfg });
+    s.sd.insertNode(node({ id: "aaaaaaaa" }));
+    s.commit();
+    expect(s.close().kind).toBe("deferred");
+    expect(s.problems.some((p) => /maxUpdateBytes/.test(p.problem))).toBe(true);
+    expect(s.updateFiles()).toEqual([]);
+    const reopened = openStore(dir, { cfg: testConfig({ storage: { maxUpdateBytes: 32 } }) });
+    expect(reopened.sd.hasNode("aaaaaaaa")).toBe(true);
+    expect(reopened.flush().kind).toBe("snapshot");
+    expect(openStore(dir).sd.hasNode("aaaaaaaa")).toBe(true);
+  });
+
   it("preserves state, deletes what it covers, and trims history with a lag", () => {
     const dir = join(tmp(), "store");
     const s = openStore(dir);
@@ -503,6 +586,108 @@ describe("compaction (§7.7)", () => {
   });
 });
 
+const pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:" + "1".repeat(64) + "\nsize 12345\n";
+
+describe("asynchronous Git LFS recovery", () => {
+  it("hides a suspended scope, then loads and indexes it in place without repeating the pull", async () => {
+    const repo = initRepo();
+    const w = world({ cwd: repo });
+    const store = w.graph.handle("shared").store;
+    store.sd.insertNode(node({ id: "aaaaaaaa" }));
+    store.commit();
+    const file = store.flush().file!;
+    const bytes = readFileSync(file);
+    w.close();
+    writeFileSync(file, pointer);
+    let finish!: () => void;
+    const calls: string[][] = [];
+    w.graph.project.git!.lfs = (args) => new Promise((resolve) => {
+      calls.push(args);
+      finish = () => { writeFileSync(file, bytes); resolve(Buffer.alloc(0)); };
+    });
+    const graph = MemoryGraph.open(w.graph.opts);
+    try {
+      expect(graph.has("shared")).toBe(false);
+      expect(graph.sharedHidden).toMatch(/git lfs pull/);
+      expect(graph.visible()).not.toContain("shared");
+      expect(graph.get("aaaaaaaa")).toBeNull();
+      graph.refresh();
+      graph.refresh();
+      expect(calls).toEqual([["pull", "--include", ".pi/realctx2/**"]]);
+      finish();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(graph.sharedHidden).toBeNull();
+      expect(graph.handle("shared").index).not.toBeNull();
+      expect(graph.get("aaaaaaaa")?.scope).toBe("shared");
+    } finally {
+      graph.close();
+    }
+  });
+
+  it("keeps local changes through a failed pull, manual repair and refresh", async () => {
+    const repo = initRepo();
+    const remote = sharedStore(repo);
+    const git = new Git(repo);
+    let pulls = 0;
+    git.lfs = async () => { pulls++; return null; };
+    const local = sharedStore(repo, { git });
+    local.sd.insertNode(node({ id: "aaaaaaaa" }));
+    local.commit();
+    remote.sd.insertNode(node({ id: "bbbbbbbb" }));
+    remote.commit();
+    const file = remote.flush().file!;
+    const bytes = readFileSync(file);
+    writeFileSync(file, pointer);
+    local.refresh();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(local.unloaded).toBe(true);
+    expect(local.refresh()).toBe(false);
+    expect(pulls).toBe(1);
+    expect(existsSync(local.journalPath!)).toBe(true);
+    writeFileSync(file, bytes);
+    expect(local.refresh()).toBe(true);
+    expect(local.unloaded).toBe(false);
+    expect(local.sd.nodeCount()).toBe(2);
+    expect(local.close().kind).toBe("update");
+    expect(sharedStore(repo).sd.nodeCount()).toBe(2);
+  });
+
+  it.skipIf(process.platform === "win32")("keeps the event loop live during a stalled subprocess and cancels it on close", async () => {
+    const repo = initRepo();
+    const seed = sharedStore(repo);
+    seed.sd.insertNode(node({ id: "aaaaaaaa" }));
+    seed.commit();
+    writeFileSync(seed.flush().file!, pointer);
+    const bin = tmp();
+    writeFileSync(join(bin, "git-lfs"), `#!/bin/sh\nexec "${process.execPath}" -e 'setInterval(() => {}, 1000)'\n`, { mode: 0o755 });
+    const git = new Git(repo);
+    const lfs = git.lfs.bind(git);
+    let task!: Promise<Buffer | null>;
+    let signal!: AbortSignal;
+    let settled = false;
+    git.lfs = (args, abort) => {
+      signal = abort;
+      const path = process.env.PATH;
+      try {
+        process.env.PATH = `${bin}:${path}`;
+        return task = lfs(args, abort).finally(() => { settled = true; });
+      } finally {
+        process.env.PATH = path;
+      }
+    };
+    const store = sharedStore(repo, { git });
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(store.unloaded).toBe(true);
+      expect(settled).toBe(false);
+    } finally {
+      store.close();
+    }
+    expect(signal.aborted).toBe(true);
+    expect(await task).toBeNull();
+  });
+});
+
 describe("shared store in git", () => {
   it("creates the skeleton, never dirties the tree for counter-only sessions, and journals them", () => {
     const repo = initRepo();
@@ -510,9 +695,10 @@ describe("shared store in git", () => {
     expect(existsSync(join(repo, ".pi"))).toBe(false); // nothing written before the first shared memory
     s.sd.insertNode(node({ id: "aaaaaaaa", text: "shared fact" }));
     s.commit();
-    expect(existsSync(s.opts.journalFile!)).toBe(true); // crash journal
+    const journal = s.journalPath!;
+    expect(existsSync(journal)).toBe(true);
     expect(s.flush().kind).toBe("update");
-    expect(existsSync(s.opts.journalFile!)).toBe(false);
+    expect(existsSync(journal)).toBe(false);
     expect(JSON.parse(readFileSync(join(s.dir, "store.json"), "utf8"))).toMatchObject({ format: 2, scope: "project-shared" });
     expect(readFileSync(join(s.dir, ".gitattributes"), "utf8")).toMatch(/\*\.loro (binary|filter=lfs)/);
     expect(existsSync(join(s.dir, "README.md"))).toBe(true);
@@ -550,6 +736,76 @@ describe("shared store in git", () => {
     for (let i = 0; i < 5; i++) s.sd.incCounter("aaaaaaaa", "delivered", 1);
     s.commit();
     expect(s.flush().kind).toBe("update");
+  });
+
+  it("recovers overlapping writers without clearing a newer generation at flush", () => {
+    const repo = initRepo();
+    const a = sharedStore(repo);
+    const b = sharedStore(repo);
+    a.sd.insertNode(node({ id: "aaaaaaaa" }));
+    a.commit();
+    b.sd.insertNode(node({ id: "bbbbbbbb" }));
+    b.commit();
+    const reader = sharedStore(repo);
+    expect(reader.sd.nodeCount()).toBe(2);
+    b.sd.insertNode(node({ id: "cccccccc" }));
+    b.commit();
+    expect(reader.flush().kind).toBe("update");
+    expect(existsSync(b.journalPath!)).toBe(true);
+    const next = sharedStore(repo);
+    expect(next.sd.nodeCount()).toBe(3);
+    next.flush();
+    expect(existsSync(b.journalPath!)).toBe(false);
+    expect(sharedStore(repo).sd.nodeCount()).toBe(3);
+  });
+
+  it("merges counter journals, including the legacy singleton, without double counting", () => {
+    const repo = initRepo();
+    const a = sharedStore(repo);
+    a.sd.insertNode(node({ id: "aaaaaaaa" }));
+    a.commit();
+    a.flush();
+    const b = sharedStore(repo);
+    for (const s of [a, b]) {
+      s.sd.incCounter("aaaaaaaa", "used", 1);
+      s.commit();
+    }
+    renameSync(a.journalPath!, a.opts.journalFile!);
+    writeFileSync(a.opts.journalFile! + ".json", JSON.stringify({ kind: "counters", deltas: 1 }));
+    const recovered = sharedStore(repo);
+    expect(recovered.sd.counterDeltas).toBe(2);
+    expect(recovered.close().kind).toBe("journal");
+    const next = sharedStore(repo);
+    expect(next.sd.counterDeltas).toBe(2);
+    expect(next.flush({ force: true }).kind).toBe("update");
+    expect(sharedStore(repo).sd.getNode("aaaaaaaa")!.counters.used).toBe(2);
+  });
+
+  it("keeps incompatible journals for the original branch and never overwrites an oversized journal", () => {
+    const repo = initRepo();
+    const cfg = testConfig({ storage: { maxUpdateBytes: 16, maxSnapshotBytes: 16 } });
+    const a = sharedStore(repo);
+    a.sd.insertNode(node({ id: "aaaaaaaa" }));
+    a.commit();
+    const base = a.flush().file!;
+    const pending = sharedStore(repo);
+    pending.sd.patchNode("aaaaaaaa", { text: "x".repeat(5000) });
+    pending.commit();
+    renameSync(base, base + ".aside");
+    const other = sharedStore(repo);
+    expect(other.problems.some((p) => /journal/.test(p.problem))).toBe(true);
+    other.sd.insertNode(node({ id: "bbbbbbbb" }));
+    other.commit();
+    other.flush();
+    expect(existsSync(pending.journalPath!)).toBe(true);
+    renameSync(base + ".aside", base);
+    const tiny = sharedStore(repo, { cfg });
+    tiny.sd.insertNode(node({ id: "cccccccc" }));
+    tiny.commit();
+    expect(tiny.flush().kind).toBe("deferred");
+    const again = sharedStore(repo);
+    expect(again.sd.getNode("aaaaaaaa")!.text).toHaveLength(5000);
+    expect(again.sd.hasNode("cccccccc")).toBe(true);
   });
 
   it("survives a crash: journaled shared writes come back in the next session", () => {
@@ -604,7 +860,7 @@ describe("shared store in git", () => {
     expect(ids.some((i) => i.startsWith("bx"))).toBe(true);
   });
 
-  it("recovers updates stranded by two compactions from git history (§7.9)", () => {
+  it.each([false, true])("recovers updates stranded by two compactions from git history (§7.9, LFS: %s)", async (lfs) => {
     const repo = initRepo();
     const rand = rng(19);
     let now = Date.parse("2026-09-01T00:00:00Z");
@@ -638,7 +894,26 @@ describe("shared store in git", () => {
       commitAll(repo, `compaction ${tag}`);
     }
     git(repo, "merge", "-q", "--no-edit", "long-lived");
-    const merged = sharedStore(repo, { clock });
+    const history = new Git(repo);
+    if (lfs) {
+      const show = history.showBytes.bind(history);
+      const objects = new Map<string, Buffer>();
+      history.showBytes = (rev, path) => {
+        const bytes = show(rev, path);
+        if (!bytes) return null;
+        const key = `version https://git-lfs.github.com/spec/v1\noid sha256:${sha256(bytes)}\nsize ${bytes.length}\n`;
+        objects.set(key, bytes);
+        return Buffer.from(key);
+      };
+      history.lfs = async (_args, _signal, input) => objects.get(Buffer.from(input!).toString()) ?? null;
+    }
+    const merged = sharedStore(repo, { clock, git: history });
+    if (lfs) {
+      expect(merged.recovered).toEqual([]);
+      expect(merged.strandedFiles()).toEqual([]);
+      expect(merged.updateFiles().length).toBeGreaterThan(0);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
     expect(merged.recovered.length).toBe(1);
     expect(merged.recovered[0]).toMatchObject({ nodesAdded: 1, nodesPatched: 1 });
     expect(merged.sd.getNode("stranded")!.text).toBe("written on the long-lived branch");

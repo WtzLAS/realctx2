@@ -60,7 +60,10 @@ export class MemoryGraph {
   readonly clock: Clock;
   readonly handles = new Map<ScopeName, ScopeHandle>();
   /** Why the shared scope is not visible, when it is not. */
-  sharedHidden: string | null = null;
+  private unavailableReason: string | null = null;
+  get sharedHidden(): string | null {
+    return this.handles.get("shared")?.store.unloadedReason || this.unavailableReason;
+  }
   private centralityCache = new Map<ScopeName, { key: string; values: Map<string, number> }>();
   private unsubscribe: Array<() => void> = [];
 
@@ -93,27 +96,32 @@ export class MemoryGraph {
         readOnly: this.opts.readOnly,
         ...extra,
       }).open();
-      let index: MemoryIndex | null = null;
-      if (!this.opts.noIndex && !store.unloaded) {
+      // Retain suspended handles so they can recover in place and be cancelled
+      // on close, but do not expose an empty or stale document to readers.
+      const handle: ScopeHandle = { name, store, index: null };
+      const openIndex = () => {
+        if (this.opts.noIndex || store.unloaded) return;
         try {
-          index = new MemoryIndex(layout.indexFile(storeId), { fdeDims: cfg.index.lateInteraction.fdeDims, fdeQuant: cfg.index.lateInteraction.fdeQuant });
-          index.sync(store.sd, store.versionKey());
+          handle.index = new MemoryIndex(layout.indexFile(storeId), { fdeDims: cfg.index.lateInteraction.fdeDims, fdeQuant: cfg.index.lateInteraction.fdeQuant });
+          handle.index.sync(store.sd, store.versionKey());
         } catch (e) {
           this.opts.telemetry?.event("index.open_failed", { scope: name, error: errMsg(e) });
-          index = null;
+          handle.index?.close();
+          handle.index = null;
         }
-      }
-      const handle: ScopeHandle = { name, store, index };
+      };
+      openIndex();
       this.handles.set(name, handle);
       this.unsubscribe.push(
         store.onChange(() => {
           this.centralityCache.delete(name);
-          this.syncIndex(name);
+          if (!handle.index) openIndex();
+          else this.syncIndex(name);
         }),
       );
     } catch (e) {
       this.opts.telemetry?.event("store.open_failed", { scope: name, error: errMsg(e) });
-      if (name === "shared") this.sharedHidden = `shared store failed to open: ${errMsg(e)}`;
+      if (name === "shared") this.unavailableReason = `shared store failed to open: ${errMsg(e)}`;
     }
   }
 
@@ -125,7 +133,7 @@ export class MemoryGraph {
     this.openScope("personal", layout.projectDir(key), `p-${key}`, { projectId: key, storeJson: { repoRootHint: project.root } });
     if (!project.sharedDir) return;
     if (!this.opts.trusted) {
-      this.sharedHidden = "project is not trusted";
+      this.unavailableReason = "project is not trusted";
       return;
     }
     this.openScope("shared", project.sharedDir, `s-${key}`, {
@@ -135,26 +143,22 @@ export class MemoryGraph {
       // the shared directory appears in the repo only once there is something to share
       lazyCreate: true,
     });
-    const shared = this.handles.get("shared");
-    if (shared?.store.unloaded) {
-      this.sharedHidden = shared.store.unloadedReason;
-      this.handles.delete("shared");
-    }
   }
 
   // ───────────── scopes
   /** Visible scopes in precedence order: personal, shared, global. */
   visible(): ScopeName[] {
-    return SCOPE_PRECEDENCE.filter((s) => this.handles.has(s));
+    return SCOPE_PRECEDENCE.filter((s) => this.has(s));
   }
 
   has(scope: ScopeName): boolean {
-    return this.handles.has(scope);
+    const h = this.handles.get(scope);
+    return !!h && !h.store.unloaded;
   }
 
   handle(scope: ScopeName): ScopeHandle {
     const h = this.handles.get(scope);
-    if (!h) throw new Error(`scope ${scope} is not available here`);
+    if (!h || h.store.unloaded) throw new Error(`scope ${scope} is not available here`);
     return h;
   }
 
@@ -188,7 +192,7 @@ export class MemoryGraph {
   }
 
   getIn(scope: ScopeName, id: string): MemoryNode | null {
-    if (!this.handles.has(scope)) return null;
+    if (!this.has(scope)) return null;
     return this.sd(scope).getNode(id);
   }
 
@@ -202,7 +206,7 @@ export class MemoryGraph {
   all(scopes: ScopeName[] = this.visible(), filter?: (n: MemoryNode, scope: ScopeName) => boolean): ScopedNode[] {
     const out: ScopedNode[] = [];
     for (const scope of scopes) {
-      if (!this.handles.has(scope)) continue;
+      if (!this.has(scope)) continue;
       for (const node of this.sd(scope).allNodes()) {
         if (node.status === "purged" || this.hidden(scope, node)) continue;
         if (filter && !filter(node, scope)) continue;
@@ -319,7 +323,7 @@ export class MemoryGraph {
   /** Layer-weighted centrality in [0, 1] for every node of a scope. */
   centrality(scope: ScopeName): Map<string, number> {
     const h = this.handles.get(scope);
-    if (!h) return new Map();
+    if (!h || h.store.unloaded) return new Map();
     const key = h.store.versionKey();
     const cached = this.centralityCache.get(scope);
     if (cached?.key === key) return cached.values;
@@ -365,13 +369,13 @@ export class MemoryGraph {
   /** Display path of an anchor, derived from the scope's registry (§6.8.1). */
   anchorPath(scope: ScopeName, a: PathAnchor): string | null {
     if (a.kind === "glob") return a.glob ?? null;
-    return this.handles.has(scope) ? this.sd(scope).pathOf(a.pathId) : null;
+    return this.has(scope) ? this.sd(scope).pathOf(a.pathId) : null;
   }
 
   // ───────────── persistence
   commit(scope: ScopeName, message?: string): void {
     const h = this.handles.get(scope);
-    if (!h) return;
+    if (!h || h.store.unloaded) return;
     h.store.commit(message);
     this.centralityCache.delete(scope);
   }
@@ -382,7 +386,7 @@ export class MemoryGraph {
 
   syncIndex(scope: ScopeName): void {
     const h = this.handles.get(scope);
-    if (!h?.index) return;
+    if (!h?.index || h.store.unloaded) return;
     try {
       h.index.sync(h.store.sd, h.store.versionKey());
     } catch (e) {

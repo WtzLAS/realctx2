@@ -1053,7 +1053,7 @@ rules only:  complied += P(complied) ;  violated += P(violated)
 ├── projects/<projectKey>/       # Project Personal scope store
 │   ├── store.json               # { repoRootHint, remoteHash }
 │   ├── snapshots/…  updates/…   # same layout as global
-│   ├── pending-shared.loro      # crash journal for shared changes & buffered counter deltas (§7.5)
+│   ├── pending-shared.loro.d/    # immutable crash journals for shared changes & buffered counters (§7.5)
 │   ├── sessions.json            # sessions started with realctx2 enabled, for project turn search (§5.6)
 │   └── querycache.jsonl         # EvoDisco query cache for this project's scopes
 ├── peers/<storeId>.json         # optional PeerID lease pool (§7.8)
@@ -1223,10 +1223,10 @@ centrality(v) = log(1 + Σ_{active e ∋ v} w_e · κ(layer(src_e), layer(dst_e)
    | Otherwise | Project Personal (outside a project: Global if P(global) ≥ 0.5, else discard) |
 
    Episodes default to Personal unless the shared rule fires.
-6. **Shared writes are held until flush.** Shared-bound writes go into the in-memory shared doc and are journaled locally in `projects/<key>/pending-shared.loro`.
+6. **Shared writes are held until flush.** Shared-bound writes go into the in-memory shared doc and are journaled locally in `projects/<key>/pending-shared.loro.d/`.
    - They are visible to this machine's retrieval right away.
    - At session end, **substantive** shared writes (new/edited/retired/merged nodes, path moves, operator outputs) are written automatically, without review, as an update file in `<repo>/.pi/realctx2/updates/` (decided; §7.5). `/realctx2 share` flushes earlier on demand.
-   - **Counter-only deltas** (retrieval/delivery/use counters from read-only sessions) stay buffered in `pending-shared.loro` and piggyback onto the next substantive flush (or flush on `/realctx2 share`, `pre-commit`, or once buffered deltas cross `shared.counterFlushThreshold`), so read-only sessions never dirty a clean git working tree (§7.5).
+   - **Counter-only deltas** (retrieval/delivery/use counters from read-only sessions) stay buffered in `pending-shared.loro.d/` and piggyback onto the next substantive flush (or flush on `/realctx2 share`, `pre-commit`, or once buffered deltas cross `shared.counterFlushThreshold`), so read-only sessions never dirty a clean git working tree (§7.5).
 7. **Embed** with the configured models (§9.2). Vectors are cached by content hash, model, d and role settings.
 8. **De-duplicate.** If an active node of the same kind in the target scope has similarity ≥ 0.92 (SF; symmetric MaxSim with late interaction) — or a `dormant` node matches by exact `contentHash` or high-confidence FTS hit (§6.5.4) — merge into it instead of creating a new node: revive it if dormant, add the evidence, record a reinforcement event, and update `lastAccessAt`.
 9. **Resolve conflicts** (FadeMem's four classes, judged by the decision model):
@@ -2105,8 +2105,8 @@ Global and Project Personal stores use the same layout under `~/.pi/agent/realct
 - **Git LFS, when installed** (decided).
   - **At creation.** If `git lfs version` succeeds when the shared store is created, `.gitattributes` uses `*.loro filter=lfs diff=lfs merge=lfs -text` instead of plain binary. Snapshots and update files then live in LFS storage, and the repo's own history stays small.
   - **Clones without git-lfs** see pointer files instead of data. realctx2 recognizes the pointer header (`version https://git-lfs.github.com/spec/v1`):
-    - if git-lfs is present, it runs `git lfs pull --include ".pi/realctx2/**"`;
-    - otherwise it leaves the shared store unloaded, and `doctor` explains the fix (install git-lfs, then pull).
+    - for a writable, trusted store, it starts one asynchronous `git lfs pull --include ".pi/realctx2/**"` per unresolved episode, with a two-minute timeout. Closing the store cancels outstanding transfers. Historical LFS snapshots needed for stranded updates are also fetched asynchronously; the original inputs stay in place until recovery.
+    - the shared store stays hidden until an automatic or manual pull resolves the pointers. A refresh picks up manual repairs and preserves local pending changes. `doctor` explains how to install git-lfs and pull.
   - **Merging is unchanged.** Files are still immutable, so their LFS pointers are only ever added and deleted.
   - **Decided once.** The choice is made when the store is created. `/realctx2 git lfs` moves future files to LFS without rewriting history.
   - **Quotas.** The hosting provider's LFS storage and bandwidth quotas apply.
@@ -2118,8 +2118,9 @@ Global and Project Personal stores use the same layout under `~/.pi/agent/realct
 - **Commits.** Changes are committed with `doc.commit()` once per logical operation: one memory write, one operator, one ingest batch.
 - **Flush:** `doc.export({ mode: "update", from: lastFlushedVersion })` writes a new file in `updates/`.
   - **When:** at session end; every 10 minutes during long sessions (checked at each turn end, so an idle session doesn't flush on a timer); before maintenance; and right after explicit user actions (remember, forget, ingest).
-  - **Shared scope:** pending changes are journaled locally in `pending-shared.loro` (so a crash loses nothing). At session end, **substantive** shared changes (new/edited/retired/merged nodes, path moves, operator outputs) flush automatically to `<repo>/.pi/realctx2/updates/`. **Counter-only deltas** from read-only sessions stay buffered in `pending-shared.loro` and piggyback onto the next substantive flush (or flush on `/realctx2 share`, `pre-commit`, or once buffered deltas exceed `shared.counterFlushThreshold`, default 50), so read-only sessions never dirty a clean git working tree. Flushes hold the per-scope lock, so two sessions never write at the same moment.
-  - **The journal records what it holds.** Next to `pending-shared.loro`, a small `pending-shared.loro.json` says whether the buffered changes are counter-only or substantive, and how many counter deltas there are. The next process to open the store, such as the session-end worker, then keeps counter-only deltas buffered. Without the note it would have to assume substantive changes and flush them into the repository.
+  - **Shared scope:** pending changes are journaled locally in `pending-shared.loro.d/` (so a crash loses nothing). At session end, **substantive** shared changes (new/edited/retired/merged nodes, path moves, operator outputs) flush automatically to `<repo>/.pi/realctx2/updates/`. **Counter-only deltas** from read-only sessions stay buffered in `pending-shared.loro.d/` and piggyback onto the next substantive flush (or flush on `/realctx2 share`, `pre-commit`, or once buffered deltas exceed `shared.counterFlushThreshold`, default 50), so read-only sessions never dirty a clean git working tree. Flushes hold the per-scope lock, so two sessions never write at the same moment.
+  - **One immutable journal generation per writer.** The filename records the kind and number of new counter deltas. Writers publish a new generation before retiring their own previous one. On open, compatible generations merge as Loro updates; a flush removes only generations it incorporated. Incompatible generations stay available for their original branch. The legacy `pending-shared.loro` and its optional JSON note are migrated on open.
+  - **Size limits.** If an update cannot fit, a snapshot is attempted instead. If neither fits, the flush is deferred and a local journal retained (including for personal/global scopes). Check `doctor` and raise the limits before retrying. Compaction revalidates its disk inputs before replacing them.
 - **Seeing other writers.** Other processes pick up new update files on their next refresh: a directory check before retrieval, or a file watcher started in `session_start`.
 
 ### 7.6 Loading and the derived index

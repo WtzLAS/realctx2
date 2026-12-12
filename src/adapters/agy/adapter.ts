@@ -11,14 +11,9 @@ import type { Config } from "../../core/config.ts";
 import type { Telemetry } from "../../core/telemetry.ts";
 import type { AuxSessionRunner, CommandDef, CommitBatch, EntryView, GuidanceMessage, HarnessAdapter, ModelPricing, SessionRecord, ToolCallView, ToolDef } from "../../core/types.ts";
 import { randomId8 } from "../../util/ids.ts";
-import { estimateTokens } from "../../util/text.ts";
+import { makeEntry, mergeInjected } from "../transcript.ts";
 import type { SessionLog } from "../claude-code/state.ts";
 import { agyAssistantId, agyResultId, type AgyTranscriptReader, agyUserId } from "./transcript.ts";
-
-function makeEntry(e: Partial<EntryView> & Pick<EntryView, "id" | "kind" | "role" | "rawText" | "timestamp">): EntryView {
-  const tokens = estimateTokens(e.rawText) + (e.toolCalls ? estimateTokens(JSON.stringify(e.toolCalls.map((c) => [c.name, c.args]))) : 0);
-  return { text: e.rawText, omitted: false, edited: false, tokens, rawTokens: tokens, rawToolCalls: e.toolCalls, ...e };
-}
 
 function stableValue(v: unknown): unknown {
   if (Array.isArray(v)) return v.map(stableValue);
@@ -34,18 +29,30 @@ const userSig = (text: string) => `user:${text.trim()}`;
 const callSig = (name: string, args: Record<string, unknown>) => `call:${name}:${JSON.stringify(stableValue(args))}`;
 const resultSig = (name: string) => `res:${name}`;
 
-function transcriptCounts(entries: EntryView[]): Map<string, number> {
+// Several hooks and overlay merges may consult the same immutable reader snapshot.
+const indexes = new WeakMap<EntryView[], { counts: Map<string, number>; ids: Set<string>; calls: Set<string> }>();
+function transcriptIndex(entries: EntryView[]) {
+  const cached = indexes.get(entries);
+  if (cached) return cached;
+  const ids = new Set<string>();
+  const calls = new Set<string>();
   const counts = new Map<string, number>();
   const bump = (k: string) => counts.set(k, (counts.get(k) ?? 0) + 1);
   for (const e of entries) {
+    ids.add(e.id);
     if (e.kind === "user") bump(userSig(e.rawText));
     else if (e.kind === "assistant" && e.toolCalls) {
-      for (const c of e.toolCalls) bump(callSig(c.name, c.args));
+      for (const c of e.toolCalls) {
+        calls.add(c.id);
+        bump(callSig(c.name, c.args));
+      }
     } else if (e.kind === "toolResult" && e.toolName) {
       bump(resultSig(e.toolName));
     }
   }
-  return counts;
+  const index = { counts, ids, calls };
+  indexes.set(entries, index);
+  return index;
 }
 
 interface OverlayItem {
@@ -95,7 +102,7 @@ export class AgyAdapter implements HarnessAdapter {
   }
 
   private currentCounts(): Map<string, number> {
-    return transcriptCounts(this.o.reader.read(this.transcriptPath).entries);
+    return transcriptIndex(this.o.reader.read(this.transcriptPath).entries).counts;
   }
 
   private overlayCount(key: string): number {
@@ -164,9 +171,7 @@ export class AgyAdapter implements HarnessAdapter {
   private merged(): { entries: EntryView[]; requestTokens: number | null } {
     const t = this.o.reader.read(this.transcriptPath);
     if (t.lastModel && this.model === "auto") this.model = t.lastModel;
-    const ids = new Set(t.entries.map((e) => e.id));
-    const calls = new Set(t.entries.flatMap((e) => (e.toolCalls ?? []).map((c) => c.id)));
-    const counts = transcriptCounts(t.entries);
+    const { ids, calls, counts } = transcriptIndex(t.entries);
     this.overlay = this.overlay.filter((o) => {
       if (ids.has(o.entry.id)) {
         if (this.batch === o) this.batch = null;
@@ -189,21 +194,7 @@ export class AgyAdapter implements HarnessAdapter {
       return true;
     });
     const entries = [...t.entries, ...this.overlay.map((o) => o.entry)];
-    const index = new Map(entries.map((e, i) => [e.id, i]));
-    const placed: Array<{ at: number; seq: number; e: EntryView }> = [];
-    this.log.messages.forEach((m, seq) => {
-      const at = m.after === "" ? -1 : (index.get(m.after) ?? entries.length);
-      placed.push({ at, seq, e: makeEntry({ id: m.id, kind: "custom_message", role: "user", rawText: m.content, timestamp: m.timestamp, customType: m.customType, details: m.details }) });
-    });
-    const out: EntryView[] = [];
-    const before = placed.filter((p) => p.at === -1).sort((a, b) => a.seq - b.seq);
-    for (const p of before) out.push(p.e);
-    entries.forEach((e, i) => {
-      out.push(e);
-      for (const p of placed) if (p.at === i) out.push(p.e);
-    });
-    for (const p of placed) if (p.at >= entries.length) out.push(p.e);
-    return { entries: out, requestTokens: t.lastRequestTokens };
+    return { entries: mergeInjected(entries, this.log.messages).entries, requestTokens: t.lastRequestTokens };
   }
 
   async listEntries(): Promise<EntryView[]> {

@@ -181,6 +181,22 @@ export class Git {
     return r.code === 0 ? r.stdout : null;
   }
 
+  /** Network-dependent LFS operations must never run on the hook's synchronous path.
+   * Invoke the executable directly so cancellation kills the transfer, not a git wrapper. */
+  async lfs(args: string[], signal: AbortSignal, input?: Uint8Array): Promise<Buffer | null> {
+    const cwd = this.root();
+    if (!cwd || signal.aborted) return null;
+    return new Promise((resolve) => {
+      const child = execFile("git-lfs", args, {
+        cwd, signal, timeout: 120_000, killSignal: "SIGKILL", encoding: "buffer",
+        maxBuffer: 256 * 1024 * 1024,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+      }, (error, stdout) => resolve(error ? null : stdout));
+      child.stdin?.on("error", () => {}); // unavailable binary or an early exit
+      child.stdin?.end(input);
+    });
+  }
+
   lfsAvailable(): boolean {
     return runSync("git", ["lfs", "version"], this.cwd, 5000).code === 0;
   }

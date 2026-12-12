@@ -4,7 +4,7 @@
  * an entry seen first through a hook and later in the file keeps one id; the file can lag the
  * live conversation by a turn.
  */
-import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { TranscriptCache, TranscriptEntries } from "../transcript.ts";
 import type { EntryView, ToolCallView } from "../../core/types.ts";
 import { estimateTokens } from "../../util/text.ts";
 
@@ -49,115 +49,104 @@ export interface ParsedTranscript {
   sessionIds: string[];
 }
 
-/** Parse transcript text. Subagent lines (`isSidechain`) and bookkeeping lines are skipped. */
-export function parseTranscript(text: string): ParsedTranscript {
-  const out: EntryView[] = [];
+function createParser() {
+  const out = new TranscriptEntries();
+  const names = new Map<string, string>();
   let lastRequestTokens: number | null = null;
   const sessionIds: string[] = [];
   let promptKey = "start";
   let textOnly = 0;
   // an assistant message is written one content block per line: group lines by message id
   let group: { msgId: string; uuid: string; timestamp: string; text: string[]; thinking: number; calls: ToolCallView[] } | null = null;
-  const flush = () => {
-    if (!group) return;
+  // Preview the open group without consuming it: the next line may extend it
+  // with another text block or replace a provisional text id with a tool id.
+  function assistant(): EntryView | undefined {
     const g = group;
-    group = null;
+    if (!g || (!g.text.length && !g.calls.length)) return;
     const extra = g.thinking + estimateTokens(JSON.stringify(g.calls.map((c) => [c.name, c.args])));
-    const id = g.calls.length ? assistantToolsId(g.calls[0]!.id) : assistantTextId(promptKey, textOnly++);
-    if (!g.text.length && !g.calls.length) return; // thinking only: nothing the model reads back as text
-    out.push(entry({ id, kind: "assistant", role: "assistant", rawText: g.text.join("\n"), timestamp: g.timestamp, toolCalls: g.calls.length ? g.calls : undefined }, g.calls.length ? extra : g.thinking));
-  };
-  for (const raw of text.split("\n")) {
-    if (!raw) continue;
-    let line: Line;
-    try {
-      line = JSON.parse(raw) as Line;
-    } catch {
-      continue; // a line still being written
-    }
-    if (line.sessionId && !sessionIds.includes(line.sessionId)) sessionIds.push(line.sessionId);
-    if (line.isSidechain || (line.type !== "user" && line.type !== "assistant") || !line.message) continue;
-    const ts = line.timestamp ?? "";
-    const content = line.message.content;
-    if (line.type === "assistant") {
-      const msgId = line.message.id ?? line.uuid ?? "";
-      if (!group || group.msgId !== msgId) {
-        flush();
-        group = { msgId, uuid: line.uuid ?? "", timestamp: ts, text: [], thinking: 0, calls: [] };
-      }
-      const u = line.message.usage;
-      if (u) lastRequestTokens = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.output_tokens ?? 0);
-      for (const b of Array.isArray(content) ? content : []) {
-        if (b.type === "text" && b.text) group.text.push(b.text);
-        else if (b.type === "thinking" && b.thinking) group.thinking += estimateTokens(b.thinking);
-        else if (b.type === "tool_use" && b.id) group.calls.push({ id: b.id, name: String(b.name ?? ""), args: (b.input && typeof b.input === "object" ? b.input : {}) as Record<string, unknown> });
-      }
-      continue;
-    }
-    flush();
-    const results = Array.isArray(content) ? content.filter((b) => b.type === "tool_result" && b.tool_use_id) : [];
-    if (results.length) {
-      for (const b of results) out.push(entry({ id: resultId(b.tool_use_id!), kind: "toolResult", role: "tool", rawText: blocksText(b.content), timestamp: ts, toolCallId: b.tool_use_id, isError: b.is_error === true }));
-      continue;
-    }
-    const body = blocksText(content);
-    if (line.isCompactSummary) {
-      out.push(entry({ id: `cs_${line.uuid ?? out.length}`, kind: "summary", role: "user", rawText: body, timestamp: ts, fixed: true }));
-      continue;
-    }
-    if (line.isMeta || !body.trim()) continue;
-    // local command output and other synthetic user lines are not prompts
-    if (/^<(local-command-|command-name|command-message|system-reminder)/.test(body.trim())) continue;
-    promptKey = line.promptId ?? line.uuid ?? promptKey;
-    textOnly = 0;
-    out.push(entry({ id: userId(promptKey), kind: "user", role: "user", rawText: body, timestamp: ts }));
+    const id = g.calls.length ? assistantToolsId(g.calls[0]!.id) : assistantTextId(promptKey, textOnly);
+    return entry({ id, kind: "assistant", role: "assistant", rawText: g.text.join("\n"), timestamp: g.timestamp, toolCalls: g.calls.length ? g.calls.slice() : undefined }, g.calls.length ? extra : g.thinking);
   }
-  flush();
-  // tool names for results: taken from the call that asked for them
-  const names = new Map<string, string>();
-  for (const e of out) for (const c of e.toolCalls ?? []) names.set(c.id, c.name);
-  for (const e of out) if (e.kind === "toolResult" && e.toolCallId) e.toolName = names.get(e.toolCallId);
-  // duplicate ids (a resumed file can repeat a line): the last occurrence keeps its place
-  const last = new Map<string, number>();
-  out.forEach((e, i) => last.set(e.id, i));
-  const unique = out.filter((e, i) => last.get(e.id) === i);
-  let at = -1;
-  unique.forEach((e, i) => {
-    if (e.kind === "summary") at = i;
-  });
-  return { entries: unique, compactedAt: at, lastRequestTokens, sessionIds };
+
+  function flush(): void {
+    if (!group) return;
+    const current = assistant();
+    if (current) out.push(current);
+    if (!group.calls.length) textOnly++; // includes thinking-only messages
+    group = null;
+  }
+
+  function append(text: string): void {
+    for (const raw of text.split("\n")) {
+      if (!raw) continue;
+      let line: Line;
+      try {
+        line = JSON.parse(raw) as Line;
+      } catch {
+        continue; // a line still being written
+      }
+      if (line.sessionId && !sessionIds.includes(line.sessionId)) sessionIds.push(line.sessionId);
+      if (line.isSidechain || (line.type !== "user" && line.type !== "assistant") || !line.message) continue;
+      const ts = line.timestamp ?? "";
+      const content = line.message.content;
+      if (line.type === "assistant") {
+        const msgId = line.message.id ?? line.uuid ?? "";
+        if (!group || group.msgId !== msgId) {
+          flush();
+          group = { msgId, uuid: line.uuid ?? "", timestamp: ts, text: [], thinking: 0, calls: [] };
+        }
+        const u = line.message.usage;
+        if (u) lastRequestTokens = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.output_tokens ?? 0);
+        for (const b of Array.isArray(content) ? content : []) {
+          if (b.type === "text" && b.text) group.text.push(b.text);
+          else if (b.type === "thinking" && b.thinking) group.thinking += estimateTokens(b.thinking);
+          else if (b.type === "tool_use" && b.id) {
+            names.set(b.id, String(b.name ?? ""));
+            group.calls.push({ id: b.id, name: String(b.name ?? ""), args: (b.input && typeof b.input === "object" ? b.input : {}) as Record<string, unknown> });
+          }
+        }
+        continue;
+      }
+      flush();
+      const results = Array.isArray(content) ? content.filter((b) => b.type === "tool_result" && b.tool_use_id) : [];
+      if (results.length) {
+        for (const b of results) out.push(entry({ id: resultId(b.tool_use_id!), kind: "toolResult", role: "tool", rawText: blocksText(b.content), timestamp: ts, toolCallId: b.tool_use_id, isError: b.is_error === true }));
+        continue;
+      }
+      const body = blocksText(content);
+      if (line.isCompactSummary) {
+        out.push(entry({ id: `cs_${line.uuid ?? out.length}`, kind: "summary", role: "user", rawText: body, timestamp: ts, fixed: true }));
+        continue;
+      }
+      if (line.isMeta || !body.trim()) continue;
+      // local command output and other synthetic user lines are not prompts
+      if (/^<(local-command-|command-name|command-message|system-reminder)/.test(body.trim())) continue;
+      promptKey = line.promptId ?? line.uuid ?? promptKey;
+      textOnly = 0;
+      out.push(entry({ id: userId(promptKey), kind: "user", role: "user", rawText: body, timestamp: ts }));
+    }
+  }
+
+  function snapshot(): ParsedTranscript {
+    const entries = out.snapshot(assistant());
+    let compactedAt = -1;
+    entries.forEach((e, i) => {
+      if (e.kind === "summary") compactedAt = i;
+      if (e.kind === "toolResult" && e.toolCallId) entries[i] = { ...e, toolName: names.get(e.toolCallId) };
+    });
+    return { entries, compactedAt, lastRequestTokens, sessionIds: sessionIds.slice() };
+  }
+  return { append, snapshot };
 }
 
-/** Reads a transcript file, re-parsing only when it changed. */
-export class TranscriptReader {
-  private cache: { path: string; size: number; mtimeMs: number; parsed: ParsedTranscript } | null = null;
+export function parseTranscript(text: string): ParsedTranscript {
+  const parser = createParser();
+  parser.append(text);
+  return parser.snapshot();
+}
 
-  read(path: string | undefined): ParsedTranscript {
-    const empty: ParsedTranscript = { entries: [], compactedAt: -1, lastRequestTokens: null, sessionIds: [] };
-    if (!path) return empty;
-    let st: { size: number; mtimeMs: number };
-    try {
-      st = statSync(path);
-    } catch {
-      return empty;
-    }
-    if (this.cache && this.cache.path === path && this.cache.size === st.size && this.cache.mtimeMs === st.mtimeMs) return this.cache.parsed;
-    let text = "";
-    try {
-      const fd = openSync(path, "r");
-      try {
-        const size = fstatSync(fd).size;
-        const buf = Buffer.alloc(size);
-        readSync(fd, buf, 0, size, 0);
-        text = buf.toString("utf8");
-      } finally {
-        closeSync(fd);
-      }
-    } catch {
-      return empty;
-    }
-    const parsed = parseTranscript(text);
-    this.cache = { path, size: st.size, mtimeMs: st.mtimeMs, parsed };
-    return parsed;
+export class TranscriptReader extends TranscriptCache<ParsedTranscript> {
+  constructor() {
+    super(createParser);
   }
 }

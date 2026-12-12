@@ -5,7 +5,6 @@
  * Design rule (§7.2): git never merges file contents. Every .loro file is written once under
  * a unique name; Loro merges the data when the store loads.
  */
-import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { type ContainerID, decodeImportBlobMeta, type ImportBatchDetail, LoroDoc, LoroMap, VersionVector } from "loro-crdt";
@@ -13,9 +12,10 @@ import type { Config } from "../core/config.ts";
 import type { Clock, ScopeName } from "../core/types.ts";
 import { errMsg } from "../util/errors.ts";
 import { ensureDir, fileSize, listFiles, readJson, removeFile, tryLock, withLockSync, writeFileAtomic, writeJson } from "../util/fs.ts";
-import { type Git, runSync } from "../util/git.ts";
+import type { Git } from "../util/git.ts";
 import { stableId8 } from "../util/ids.ts";
 import { sha256 } from "../util/text.ts";
+import { PendingJournal } from "./journal.ts";
 import { applyStateDiff, type RecoveryReport } from "./recover.ts";
 import { nodeFromJson, ScopeDoc } from "./schema.ts";
 
@@ -65,7 +65,7 @@ export interface StoreProblem {
 export interface FlushResult {
   file: string | null;
   bytes: number;
-  /** `deferred`: another process held the store lock and the caller asked not to wait for it. */
+  /** `deferred`: lock busy or no safe on-disk representation available; see problems. */
   kind: "update" | "snapshot" | "journal" | "deferred" | "none";
 }
 
@@ -115,9 +115,9 @@ function mergeVV(a: VersionVector, b: VersionVector): VersionVector {
   return new VersionVector(out);
 }
 
-function blobEndVV(bytes: Uint8Array): VersionVector | null {
+function blobEndVV(bytes: Uint8Array, checkChecksum = false): VersionVector | null {
   try {
-    return decodeImportBlobMeta(bytes, false).partialEndVersionVector;
+    return decodeImportBlobMeta(bytes, checkChecksum).partialEndVersionVector;
   } catch {
     return null;
   }
@@ -150,9 +150,20 @@ export class ScopeStore {
   private listeners = new Set<() => void>();
   private leasedPeer: string | null = null;
   private opened = false;
+  private readonly pending: PendingJournal;
+  private initialized = false;
+  private lfsPointer: string | null = null;
+  private readonly lfsAbort = new AbortController();
+  private historyPending = false;
+
+  get journalPath(): string | null {
+    return this.pending.path;
+  }
 
   constructor(opts: StoreOptions) {
     this.opts = opts;
+    // Personal/global use the local fallback only if neither on-disk format fits.
+    this.pending = new PendingJournal(opts.journalFile ?? `${opts.lockFile}.pending`);
     this.scope = opts.scope;
     this.storeId = opts.storeId;
     this.dir = opts.dir;
@@ -248,6 +259,7 @@ export class ScopeStore {
       if (!this.opts.lazyCreate && !this.readOnly) this.create();
     }
     const loaded = this.loadDoc();
+    if (this.unloaded) return this;
     const doc = loaded.doc;
     this.sd.replace(doc);
     this.flushedVV = doc.version();
@@ -263,6 +275,7 @@ export class ScopeStore {
     this.checkCollisions();
     // nodes left in "purged" state by a crashed session still have to leave the files
     for (const n of this.sd.allNodes()) if (n.status === "purged") this.pendingPurge.add(n.id);
+    this.initialized = true;
     this.changed();
     return this;
   }
@@ -291,7 +304,7 @@ export class ScopeStore {
     const out = new Map<string, Manifest>();
     for (const f of listFiles(this.snapshotsDir, ".json")) {
       const m = readJson<Manifest | null>(join(this.snapshotsDir, f), null);
-      if (!m || typeof m.epoch !== "string" || !Array.isArray(m.parents) || !Array.isArray(m.covers)) {
+      if (!m || typeof m.epoch !== "string" || `${m.epoch}.json` !== f || !Array.isArray(m.parents) || !Array.isArray(m.covers) || !Array.isArray(m.head)) {
         this.problems.push({ file: f, problem: "unreadable snapshot manifest" });
         continue;
       }
@@ -307,11 +320,17 @@ export class ScopeStore {
     return [...all.values()].filter((m) => !parents.has(m.epoch)).sort((a, b) => (a.epoch < b.epoch ? -1 : 1));
   }
 
+  private problem(file: string | undefined, problem: string): void {
+    if (!this.problems.some((p) => p.file === file && p.problem === problem)) this.problems.push({ file, problem });
+  }
   private readBlob(path: string, cap: number, label: string): Uint8Array | null {
     const size = fileSize(path);
-    if (size === 0) return null;
+    if (size === 0) {
+      this.problem(label, "empty, missing or unreadable file; restore it before compacting");
+      return null;
+    }
     if (size > cap) {
-      this.problems.push({ file: label, problem: `file is ${size} bytes, over the ${cap}-byte cap; skipped` });
+      this.problem(label, `file is ${size} bytes, over the ${cap}-byte cap; skipped. Raise the storage limit before compacting`);
       return null;
     }
     try {
@@ -322,30 +341,41 @@ export class ScopeStore {
     }
   }
 
-  private tryLfsPull(): boolean {
+  /** One pull per unresolved episode. Keep the old document (including local
+   * changes) intact but unavailable until a pull or manual checkout resolves it. */
+  private waitForLfs(pointer: string): void {
+    const first = !this.lfsPointer;
+    this.lfsPointer = pointer;
+    this.unloaded = true;
+    this.unloadedReason = "Store contains Git LFS pointers: install git-lfs, then run `git lfs pull`";
+    this.problem(undefined, this.unloadedReason);
     const git = this.opts.git;
-    const root = git?.root();
-    if (!git || !root || !git.lfsAvailable()) return false;
+    if (!first || this.readOnly || !git || this.scope !== "shared") return;
+    const root = git.root();
+    if (!root) return;
     const rel = relative(root, this.dir).split("\\").join("/");
-    return runSync("git", ["lfs", "pull", "--include", `${rel}/**`], root, 120_000).code === 0;
+    const signal = this.lfsAbort.signal;
+    void git.lfs(["pull", "--include", `${rel}/**`], signal).then(() => {
+      if (!signal.aborted && this.unloaded) this.refresh();
+    }).catch((e) => {
+      if (!signal.aborted) this.problem(pointer, `Git LFS recovery failed: ${errMsg(e)}`);
+    });
   }
 
-  /** Build a document from the files on disk; never leaves a half-applied import behind. */
-  private loadDoc(allowLfsPull = true): { doc: LoroDoc; stranded: string[] } {
+  /** Discover and read the exact inputs of one load or compaction, snapshots first. */
+  private scanInputs() {
+    const before = this.problems.length;
     const manifests = this.readManifests();
     const live = this.liveManifests(manifests);
     const covered = new Set<string>();
     for (const m of live) for (const c of m.covers) covered.add(c);
     const blobs: Array<{ name: string; bytes: Uint8Array; snapshot: boolean }> = [];
-    let pointers = 0;
+    let pointer: string | undefined;
     for (const m of live) {
       const name = `${m.epoch}.loro`;
       const bytes = this.readBlob(join(this.snapshotsDir, name), this.opts.cfg.storage.maxSnapshotBytes, `snapshots/${name}`);
-      if (!bytes) {
-        this.problems.push({ file: `snapshots/${name}`, problem: "snapshot file missing or unreadable" });
-        continue;
-      }
-      if (isLfsPointer(bytes)) pointers++;
+      if (!bytes) continue;
+      if (isLfsPointer(bytes)) pointer = join(this.snapshotsDir, name);
       else blobs.push({ name: `snapshots/${name}`, bytes, snapshot: true });
     }
     const updateNames = listFiles(this.updatesDir, ".loro");
@@ -353,21 +383,24 @@ export class ScopeStore {
       if (covered.has(name)) continue;
       const bytes = this.readBlob(join(this.updatesDir, name), this.opts.cfg.storage.maxUpdateBytes, `updates/${name}`);
       if (!bytes) continue;
-      if (isLfsPointer(bytes)) pointers++;
+      if (isLfsPointer(bytes)) pointer = join(this.updatesDir, name);
       else blobs.push({ name: `updates/${name}`, bytes, snapshot: false });
     }
-    this.manifests = manifests;
-    if (pointers > 0) {
-      // clones without git-lfs see pointer files (§7.4)
-      if (allowLfsPull && this.tryLfsPull()) return this.loadDoc(false);
-      this.unloaded = true;
-      this.unloadedReason = `${pointers} store file(s) are Git LFS pointers: install git-lfs, then run \`git lfs pull\``;
-      this.problems.push({ problem: this.unloadedReason });
+    const complete = this.problems.length === before && !pointer &&
+      blobs.length === live.length + updateNames.filter((n) => !covered.has(n)).length &&
+      (!manifests.size || live.length > 0);
+    return { manifests, live, covered, blobs, pointer, complete, updateNames };
+  }
+
+  /** Build a document from the files on disk; never leaves a half-applied import behind. */
+  private loadDoc(): { doc: LoroDoc; stranded: string[] } {
+    const { manifests, blobs: ordered, pointer, complete } = this.scanInputs();
+    if (pointer) {
+      this.waitForLfs(pointer);
       return { doc: freshDoc(), stranded: [] };
     }
-    this.seen = new Set([...live.map((m) => `snapshots/${m.epoch}.loro`), ...updateNames.map((n) => `updates/${n}`)]);
-    // snapshots first: updates may depend on them
-    const ordered = [...blobs].sort((a, b) => Number(b.snapshot) - Number(a.snapshot));
+    this.manifests = manifests;
+    this.seen = new Set(ordered.map((b) => b.name));
     const doc = freshDoc();
     if (tryImport(doc, ordered.map((b) => b.bytes))) return { doc, stranded: [] };
     // Some file cannot be applied (trimmed history, corruption). Find the good set incrementally
@@ -388,42 +421,48 @@ export class ScopeStore {
       rest = failed;
     }
     goodDoc.setRecordTimestamp(true);
-    return { doc: goodDoc, stranded: rest.map((b) => b.name) };
+    let intact = complete;
+    for (const b of rest) {
+      this.seen.delete(b.name);
+      if (!blobEndVV(b.bytes, true)) {
+        this.problem(b.name, "corrupt or unsupported Loro file; restore it before compacting");
+        intact = false;
+      }
+    }
+    // Missing or corrupt inputs can explain pending dependencies. Don't strand their dependants.
+    return { doc: goodDoc, stranded: intact ? rest.map((b) => b.name) : [] };
   }
 
   private importJournal(): void {
-    const file = this.opts.journalFile;
-    if (!file || !existsSync(file)) return;
-    const bytes = this.readBlob(file, this.opts.cfg.storage.maxUpdateBytes * 4, "pending-shared.loro");
-    if (!bytes) return;
-    if (tryImport(this.sd.doc, [bytes])) {
-      // Journaled changes are local-only until the next flush. Counter-only deltas keep waiting
-      // for a substantive flush, so a read-only session never dirties the working tree, whichever
-      // process opens the store next (§7.5). Without the note, assume the worst about them.
-      if (this.hasUnflushed()) {
-        const note = readJson<{ kind?: string; deltas?: number } | null>(`${file}.json`, null);
-        if (note?.kind === "counters") {
-          this.sd.dirty = "counters";
-          this.sd.counterDeltas = Math.max(0, Number(note.deltas) || 0);
-        } else this.sd.dirty = "substantive";
-        this.sd.invalidate();
-      }
-      return;
-    }
-    // e.g. a branch switch: the journal's base is not in this branch's history
-    const aside = `${file}.stranded-${stamp(this.clock())}`;
     try {
-      renameSync(file, aside);
-    } catch {
-      // keep going without the journal
+      for (const entry of this.pending.entries(this.readOnly)) {
+        if (!existsSync(entry.file)) continue; // another session already flushed it
+        // These private files are not repository inputs. A small configured update/snapshot
+        // cap must not make a journal written by this process unreadable on restart.
+        const cap = Math.max(256 * 1024 * 1024, this.opts.cfg.storage.maxSnapshotBytes, this.opts.cfg.storage.maxUpdateBytes);
+        const bytes = this.readBlob(entry.file, cap, entry.file);
+        if (!bytes) continue;
+        const probe = this.sd.doc.fork();
+        if (!tryImport(probe, [bytes])) {
+          this.problem(entry.file, "journal could not be applied; retained for recovery on its original branch");
+          continue;
+        }
+        const end = blobEndVV(bytes);
+        const covered = end && this.flushedVV.compare(end);
+        if (covered != null && covered >= 0) {
+          if (!this.readOnly) removeFile(entry.file);
+          continue;
+        }
+        probe.setRecordTimestamp(true);
+        this.sd.replace(probe);
+        this.pending.track(entry);
+        if (!entry.counters) this.sd.dirty = "substantive";
+        else if (this.sd.dirty === "none") this.sd.dirty = "counters";
+        this.sd.counterDeltas += entry.deltas;
+      }
+    } catch (e) {
+      this.problem(undefined, `journal recovery failed; files retained: ${errMsg(e)}`);
     }
-    removeFile(`${file}.json`);
-    this.problems.push({ file: "pending-shared.loro", problem: "journal could not be applied on this branch; moved aside" });
-    // the failed import may have left operations queued: start again from the files
-    const loaded = this.loadDoc();
-    this.sd.replace(loaded.doc);
-    this.flushedVV = loaded.doc.version();
-    this.flushedFrontiers = loaded.doc.frontiers() as Frontiers;
   }
 
   // ───────────── PeerIDs (§7.8)
@@ -503,18 +542,15 @@ export class ScopeStore {
     return this.sd.doc.version().compare(this.flushedVV) !== 0;
   }
 
-  private journal(): void {
-    const file = this.opts.journalFile;
-    if (!file || this.readOnly || this.unloaded) return;
+  private journal(oversized = false): string | null {
+    if ((!this.opts.journalFile && !oversized) || this.readOnly || this.unloaded) return null;
     try {
-      if (!this.hasUnflushed() || this.sd.dirty === "none") {
-        return;
-      }
-      writeFileAtomic(file, this.sd.doc.export({ mode: "update", from: this.flushedVV }));
-      // what kind of changes wait here: the next process to open the store needs to know
-      writeJson(`${file}.json`, { kind: this.sd.dirty, deltas: this.sd.counterDeltas });
+      if (!this.hasUnflushed() || this.sd.dirty === "none") return null;
+      const bytes = this.sd.doc.export({ mode: "update", from: this.flushedVV });
+      return this.pending.write(bytes, this.sd.dirty === "counters", this.sd.counterDeltas);
     } catch (e) {
-      this.problems.push({ file: "pending-shared.loro", problem: `journal write failed: ${errMsg(e)}` });
+      this.problem(undefined, `journal write failed: ${errMsg(e)}`);
+      return null;
     }
   }
 
@@ -536,8 +572,8 @@ export class ScopeStore {
     if (this.pendingPurge.size > 0 && !opts.keepPurges) return this.purgeFlush();
     if (!this.hasUnflushed() || this.sd.dirty === "none") return none;
     if (this.scope === "shared" && !opts.force && this.sd.dirty === "counters" && this.sd.counterDeltas < this.opts.cfg.shared.counterFlushThreshold) {
-      this.journal();
-      return { file: this.opts.journalFile ?? null, bytes: 0, kind: "journal" };
+      const file = this.journal();
+      return { file, bytes: 0, kind: file ? "journal" : "deferred" };
     }
     if (!this.exists()) this.create();
     if (opts.wait === false) {
@@ -563,6 +599,9 @@ export class ScopeStore {
       // an update this large would be skipped by every loader: fold it into a snapshot instead
       const snap = this.compactLocked({ reason: "oversized-update" });
       if (snap) return snap;
+      const file = this.journal(true);
+      this.problem(file ?? undefined, `update is ${bytes.length} bytes, over storage.maxUpdateBytes; snapshot unavailable. ${file ? "Journal retained" : "Changes not saved"}; check inputs and raise maxUpdateBytes or maxSnapshotBytes before retrying`);
+      return { file, bytes: 0, kind: "deferred" };
     }
     const name = `${stamp(this.clock())}-${doc.peerIdStr}-${sha256(bytes).slice(0, 8)}.loro`;
     ensureDir(this.updatesDir);
@@ -579,27 +618,37 @@ export class ScopeStore {
     this.sd.dirty = "none";
     this.sd.counterDeltas = 0;
     this.lastFlushAt = this.clock().getTime();
-    if (this.opts.journalFile) {
-      removeFile(this.opts.journalFile);
-      removeFile(`${this.opts.journalFile}.json`);
-    }
+    this.pending.flushed();
   }
 
   /** Pick up files written by other processes or by git (§7.5). Returns true when the doc changed. */
   refresh(): boolean {
-    if (!this.opened || this.unloaded) return false;
+    if (!this.opened) return false;
+    if (this.lfsPointer) {
+      // Manual pulls also work after a failed automatic pull. Avoid repeatedly
+      // reading the entire store while the same tiny pointer is still present.
+      const size = fileSize(this.lfsPointer);
+      if (size > 0 && size <= 400 && isLfsPointer(readFileSync(this.lfsPointer))) return false;
+      this.problems = this.problems.filter((p) => p.problem !== this.unloadedReason);
+      this.unloadedReason = "";
+      this.unloaded = false;
+      if (this.initialized) this.reload();
+      else this.open();
+      if (!this.unloaded) this.lfsPointer = null;
+      return !this.unloaded;
+    }
     const manifests = this.readManifests();
     const live = this.liveManifests(manifests);
     const covered = new Set<string>();
     for (const m of live) for (const c of m.covers) covered.add(c);
     const fresh: Array<{ name: string; bytes: Uint8Array; snapshot: boolean }> = [];
-    let pointers = 0;
+    let pointer: string | undefined;
     for (const m of live) {
       const key = `snapshots/${m.epoch}.loro`;
       if (this.seen.has(key)) continue;
       const bytes = this.readBlob(join(this.snapshotsDir, `${m.epoch}.loro`), this.opts.cfg.storage.maxSnapshotBytes, key);
       if (!bytes) continue;
-      if (isLfsPointer(bytes)) pointers++;
+      if (isLfsPointer(bytes)) pointer = join(this.dir, key);
       else fresh.push({ name: key, bytes, snapshot: true });
     }
     const names = listFiles(this.updatesDir, ".loro");
@@ -608,16 +657,12 @@ export class ScopeStore {
       if (this.seen.has(key) || covered.has(name)) continue;
       const bytes = this.readBlob(join(this.updatesDir, name), this.opts.cfg.storage.maxUpdateBytes, key);
       if (!bytes) continue;
-      if (isLfsPointer(bytes)) pointers++;
+      if (isLfsPointer(bytes)) pointer = join(this.dir, key);
       else fresh.push({ name: key, bytes, snapshot: false });
     }
-    if (pointers > 0) {
-      if (this.tryLfsPull()) {
-        this.reload();
-        return true;
-      }
-      const msg = `${pointers} newly pulled store file(s) are Git LFS pointers: install git-lfs, then run \`git lfs pull\``;
-      if (!this.problems.some((p) => p.problem === msg)) this.problems.push({ problem: msg });
+    if (pointer) {
+      this.waitForLfs(pointer);
+      return false;
     }
     // a branch switch or revert can also take files away: then the state must be rebuilt
     const present = new Set([...live.map((m) => `snapshots/${m.epoch}.loro`), ...names.map((n) => `updates/${n}`)]);
@@ -744,6 +789,7 @@ export class ScopeStore {
     const deltas = this.sd.counterDeltas;
     const oldFlushed = this.flushedFrontiers;
     let loaded = this.loadDoc();
+    if (this.unloaded) return;
     let doc = loaded.doc;
     const flushedVV = doc.version();
     const flushedFrontiers = doc.frontiers() as Frontiers;
@@ -752,6 +798,7 @@ export class ScopeStore {
       if (!carried) {
         // the update's history is not in the rebuilt document: re-apply it as plain writes
         loaded = this.loadDoc();
+        if (this.unloaded) return;
         doc = loaded.doc;
         try {
           const base = old.forkAt(oldFlushed);
@@ -761,6 +808,7 @@ export class ScopeStore {
           carried = true;
         } catch (e) {
           this.problems.push({ problem: `local changes could not be carried over a reload: ${errMsg(e)}` });
+          return; // never mark the old journal flushed after a failed carry-over
         }
       }
     }
@@ -868,13 +916,48 @@ export class ScopeStore {
   }
 
   private compactLocked(opts: { reason?: string; nonLagged?: boolean }): FlushResult | null {
-    // everything on disk goes into the new snapshot
-    this.refresh();
+    // Revalidate even known names: git may have replaced a file or the configured
+    // caps may have changed. Never cover files discovered after this verified read.
+    const { manifests, live, covered, blobs, complete, updateNames } = this.scanInputs();
+    const disk = freshDoc();
+    const diskVV = complete && tryImport(disk, blobs.map((b) => b.bytes)) ? disk.version() : null;
+    const cmp = diskVV?.compare(this.flushedVV);
+    if (!diskVV || cmp == null || cmp < 0) {
+      this.problem(undefined, "compaction blocked: incomplete or changed store; restore missing inputs, check file limits and Git LFS, then refresh");
+      return null;
+    }
+    // Files left after a previous compaction may predate the shallow root. Check
+    // their checksums and version vectors rather than importing them a second time.
+    for (const name of updateNames) {
+      if (!covered.has(name)) continue;
+      const bytes = this.readBlob(join(this.updatesDir, name), this.opts.cfg.storage.maxUpdateBytes, `updates/${name}`);
+      const end = bytes && blobEndVV(bytes, true);
+      const included = end && diskVV.compare(end);
+      if (included == null || included < 0) {
+        this.problem(name, "compaction blocked: cannot verify snapshot coverage; check the manifest and restore the original update");
+        return null;
+      }
+    }
     const doc = this.sd.doc;
     doc.commit();
-    const live = this.liveSnapshots();
+    if (cmp > 0) {
+      const fresh = blobs.filter((b) => !this.seen.has(b.name)).map((b) => b.bytes);
+      const probe = doc.fork();
+      const contains = tryImport(probe, fresh) ? probe.version().compare(diskVV) : undefined;
+      if (contains == null || contains < 0 || !tryImport(doc, fresh)) {
+        this.problem(undefined, "compaction blocked: new inputs require a refresh");
+        return null;
+      }
+      this.manifests = manifests;
+      this.seen = new Set(blobs.map((b) => b.name));
+      this.flushedVV = diskVV;
+      this.flushedFrontiers = disk.frontiers() as Frontiers;
+      this.sd.invalidate();
+      this.checkCollisions();
+      this.changed();
+    }
     const head = doc.frontiers() as Frontiers;
-    const covers = this.updateFiles();
+    const covers = updateNames; // verified imports or already covered by a verified live snapshot
     if (!live.length && !covers.length && !this.hasUnflushed()) return null;
     let root: Frontiers = [];
     let bytes: Uint8Array | null = null;
@@ -915,11 +998,12 @@ export class ScopeStore {
       root = doc.isShallow() ? (doc.shallowSinceFrontiers() as Frontiers) : [];
     }
     if (bytes.length > this.opts.cfg.storage.maxSnapshotBytes) {
-      this.problems.push({ problem: `snapshot would be ${bytes.length} bytes, over the cap; compaction skipped` });
+      this.problem(undefined, `snapshot would be ${bytes.length} bytes, over the cap; compaction skipped`);
       return null;
     }
     const now = this.clock();
     const epoch = `${stamp(now)}-${sha256(bytes).slice(0, 8)}`;
+    if (manifests.has(epoch)) return null; // identical snapshot at the same clock tick
     const manifest: Manifest = { epoch, parents: live.map((m) => m.epoch), covers, shallowRoot: root, head, bytes: bytes.length, createdAt: now.toISOString() };
     ensureDir(this.snapshotsDir);
     writeFileAtomic(join(this.snapshotsDir, `${epoch}.loro`), bytes);
@@ -951,6 +1035,7 @@ export class ScopeStore {
     if (!this.exists()) this.create();
     return this.withLock(() => {
       this.refresh();
+      if (this.unloaded) return { file: null, bytes: 0, kind: "deferred" };
       for (const id of this.pendingPurge) this.sd.deleteNode(id);
       this.sd.commit("purge");
       const result = this.compactLocked({ nonLagged: true, reason: "purge" });
@@ -984,9 +1069,22 @@ export class ScopeStore {
       const bytes = this.readBlob(join(this.dir, name), this.opts.cfg.storage.maxSnapshotBytes, name);
       if (bytes) blobs.push({ name, bytes });
     }
-    if (!blobs.length) return;
+    if (blobs.length !== names.length) {
+      this.problem(undefined, "stranded recovery deferred: not all inputs are readable");
+      return;
+    }
     let base: Uint8Array | null = null;
-    if (git && root) base = this.findBaseSnapshot(git, root, blobs.map((b) => b.bytes));
+    const pointers: Uint8Array[] = [];
+    if (git && root) base = this.findBaseSnapshot(git, root, blobs.map((b) => b.bytes), pointers);
+    if (!base && git && pointers.length) {
+      // Don't park or delete updates just because their historical base is remote.
+      for (const name of names) this.seen.add(name);
+      if (!this.historyPending && !this.readOnly) {
+        this.historyPending = true;
+        void this.fetchHistory(git, pointers, blobs.map((b) => b.bytes));
+      }
+      return;
+    }
     // a stranded snapshot carries its own state: it can be diffed against an empty base
     const selfContained = !base && blobs.every((b) => b.name.startsWith("snapshots/"));
     if (!base && !selfContained) {
@@ -1005,7 +1103,7 @@ export class ScopeStore {
       if (!this.readOnly) {
         // one new update file replaces the stranded ones
         const res = this.flush({ force: true });
-        if (res.kind !== "none") {
+        if (res.kind === "update" || res.kind === "snapshot") {
           for (const name of names) {
             removeFile(join(this.dir, name));
             if (name.startsWith("snapshots/")) removeFile(join(this.dir, name.replace(/\.loro$/, ".json")));
@@ -1018,8 +1116,33 @@ export class ScopeStore {
     }
   }
 
+  private historicalBase: { pointer: Uint8Array; bytes: Uint8Array } | null = null;
+
+  /** Re-read the checkout and re-check the candidate against current history
+   * before applying a diff: the branch may have changed during the download. */
+  private async fetchHistory(git: Git, pointers: Uint8Array[], stranded: Uint8Array[]): Promise<void> {
+    const signal = this.lfsAbort.signal;
+    try {
+      for (const pointer of pointers) {
+        const bytes = await git.lfs(["smudge"], signal, pointer);
+        if (signal.aborted) return;
+        if (!bytes || isLfsPointer(bytes) || bytes.length > this.opts.cfg.storage.maxSnapshotBytes) continue;
+        if (!tryImport(freshDoc(), [bytes, ...stranded])) continue;
+        this.historicalBase = { pointer, bytes };
+        this.reload();
+        return;
+      }
+      this.problem(undefined, "Git LFS history unavailable; stranded inputs retained. Fetch the missing objects and reopen");
+    } catch (e) {
+      if (!signal.aborted) this.problem(undefined, `Git LFS history recovery failed; inputs retained: ${errMsg(e)}`);
+    } finally {
+      this.historicalBase = null;
+      this.historyPending = false;
+    }
+  }
+
   /** Search git history for a deleted snapshot on which the stranded files apply cleanly. */
-  private findBaseSnapshot(git: Git, root: string, stranded: Uint8Array[]): Uint8Array | null {
+  private findBaseSnapshot(git: Git, root: string, stranded: Uint8Array[], pointers: Uint8Array[]): Uint8Array | null {
     const real = (p: string) => {
       try {
         return realpathSync(p);
@@ -1041,9 +1164,11 @@ export class ScopeStore {
         let bytes: Uint8Array | null = git.showBytes(`${commit}^`, path);
         if (!bytes) continue;
         if (isLfsPointer(bytes)) {
-          const smudged = runSyncBytes("git", ["lfs", "smudge"], root, Buffer.from(bytes));
-          if (!smudged || isLfsPointer(smudged)) continue;
-          bytes = smudged;
+          if (!this.historicalBase || !Buffer.from(bytes).equals(this.historicalBase.pointer)) {
+            pointers.push(bytes);
+            continue;
+          }
+          bytes = this.historicalBase.bytes;
         }
         if (tryImport(freshDoc(), [bytes, ...stranded])) return bytes;
       }
@@ -1079,6 +1204,8 @@ export class ScopeStore {
     } catch (e) {
       this.problems.push({ problem: `flush at close failed: ${errMsg(e)}` });
     }
+    this.opened = false;
+    this.lfsAbort.abort();
     this.releasePeer();
     this.listeners.clear();
     return res;
@@ -1108,13 +1235,6 @@ function localBranchName(ref: string | null): string | null {
   return ref.replace(/^origin\//, "");
 }
 
-function runSyncBytes(cmd: string, args: string[], cwd: string, input: Buffer): Uint8Array | null {
-  try {
-    return new Uint8Array(execFileSync(cmd, args, { cwd, input, maxBuffer: 256 * 1024 * 1024, stdio: ["pipe", "pipe", "ignore"] }));
-  } catch {
-    return null;
-  }
-}
 
 export function sharedGitattributes(lfs: boolean): string {
   const loro = lfs ? "*.loro filter=lfs diff=lfs merge=lfs -text linguist-generated=true" : "*.loro binary linguist-generated=true";

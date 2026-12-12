@@ -425,6 +425,19 @@ describe("/realctx2 commands (§10)", () => {
     await r.host.shutdown({ spawnWorker: false });
   });
 
+  it("reports unresolved Git LFS inputs instead of suggesting a new shared store", async () => {
+    const r = await rig();
+    try {
+      const store = r.host.memory!.graph.handle("shared").store;
+      store.opts.git!.lfs = async () => null;
+      write(r.repo, ".pi/realctx2/updates/test.loro", "version https://git-lfs.github.com/spec/v1\noid sha256:" + "1".repeat(64) + "\nsize 12345\n");
+      store.refresh();
+      for (const cmd of ["share", "compact shared", "doctor"]) expect(await r.run(cmd)).toContain("git lfs pull");
+    } finally {
+      await r.host.shutdown({ spawnWorker: false });
+    }
+  });
+
   it("paths, export, share, compact, maintain, policy, review and git hooks", async () => {
     const r = await rig();
     const fact = idOf(await r.run('remember "users rows are soft-deleted via deletedAt." --scope shared --path src/db/schema.ts'));

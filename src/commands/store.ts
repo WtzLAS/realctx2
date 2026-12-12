@@ -24,11 +24,13 @@ function scopesArg(host: Host, p: Parsed): ScopeName[] | null {
 export async function share(host: Host, io: CommandIO, p: Parsed): Promise<void> {
   const mem = host.memory;
   if (!mem) return io.print("Memory is unavailable.");
+  if (mem.graph.sharedHidden) return io.print(`Shared store unavailable: ${mem.graph.sharedHidden}`);
   if (!mem.graph.has("shared")) return io.print(host.trusted ? "This project has no shared store yet. It is created by the first shared memory (remember with scope shared, or /realctx2 ingest)." : "The shared store is not loaded because the project is not trusted.");
   mem.accounting.flush(mem.graph, host.cfg);
   // `force` also writes buffered counter-only deltas (§7.5)
   const res = mem.graph.flush({ force: true, scopes: ["shared"], keepPurges: true });
   const wrote = res.filter((r) => r.kind === "update" || r.kind === "snapshot");
+  if (!res.length || res.some((r) => r.kind === "deferred")) return io.print("Shared flush deferred. Check /realctx2 doctor for storage problems before retrying.");
   const lines = [wrote.length ? `Flushed shared changes: ${wrote.map((r) => `${r.kind} (${num(r.bytes)} bytes)`).join(", ")}.` : "No pending shared changes to flush."];
   const pending = uncommittedShared(host);
   const git = host.project.git;
@@ -85,6 +87,7 @@ export async function compact(host: Host, io: CommandIO, p: Parsed): Promise<voi
   if (!mem) return io.print("Memory is unavailable.");
   const scopes = scopesArg(host, p);
   if (!scopes) return io.print("Usage: /realctx2 compact [global|personal|shared]");
+  if (!scopes.length && p.positional[0] === "shared" && mem.graph.sharedHidden) return io.print(`Shared store unavailable: ${mem.graph.sharedHidden}`);
   const lines: string[] = [];
   for (const scope of scopes) {
     const store = mem.graph.handle(scope).store;
@@ -94,13 +97,15 @@ export async function compact(host: Host, io: CommandIO, p: Parsed): Promise<voi
       continue;
     }
     try {
-      store.flush({ force: true });
-      const r = store.compact({ reason: "manual" });
+      const flushed = store.flush({ force: true });
+      // A large update can already have compacted the store or failed its size checks.
+      const r = flushed.kind === "snapshot" ? flushed : flushed.kind === "deferred" ? null : store.compact({ reason: "manual" });
       const after = store.stats();
       if (r?.kind === "snapshot") {
         mem.graph.syncIndex(scope);
         lines.push(`${scope}: ${before.updates} update file(s) and ${before.snapshots} snapshot(s) → ${after.updates} and ${after.snapshots} (${num(before.updateBytes + before.snapshotBytes)} → ${num(after.updateBytes + after.snapshotBytes)} bytes).`);
-      } else lines.push(`${scope}: nothing to compact${store.readOnly ? " (read-only)" : ""}.`);
+      } else if (store.problems.length) lines.push(`${scope}: not compacted: ${store.problems.at(-1)!.problem}`);
+      else lines.push(`${scope}: nothing to compact${store.readOnly ? " (read-only)" : ""}.`);
     } catch (e) {
       lines.push(`${scope}: compaction failed: ${errMsg(e)}`);
     }

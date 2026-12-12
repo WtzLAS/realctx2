@@ -289,6 +289,7 @@ export async function doctor(host: Host, io: CommandIO): Promise<void> {
       else ok(`Embedding model ${c.model} (${c.kind}) calibrated ${c.calibratedAt.slice(0, 10)} (${c.source}).`);
     }
     // store integrity, stranded updates, LFS, schema versions
+    if (mem.graph.sharedHidden) warn(`Shared store unavailable: ${mem.graph.sharedHidden}`);
     for (const scope of mem.graph.visible()) {
       const store = mem.graph.handle(scope).store;
       const st = store.stats();

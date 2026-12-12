@@ -9,6 +9,7 @@ import { agyEffortFor, AgyAuxRunner } from "../src/adapters/agy/aux.ts";
 import { type AgyHookInput, AgyServer } from "../src/adapters/agy/server.ts";
 import { AgyTranscriptReader, parseAgyTranscript, unwrapUserRequest } from "../src/adapters/agy/transcript.ts";
 import type { SpawnFn } from "../src/adapters/claude-code/aux.ts";
+import { request } from "../src/adapters/claude-code/socket.ts";
 import { pathEventOf } from "../src/adapters/pathevents.ts";
 import { loadAnySession } from "../src/adapters/sessions.ts";
 import { Layout } from "../src/core/config.ts";
@@ -198,6 +199,19 @@ describe("Antigravity (agy) transcript & path events", () => {
     expect(reader.read(tr.file).entries.length).toBe(4); // cached
   });
 
+  it("consumes explicit tool calls once, even out of order and mixed with unnamed results", () => {
+    const rows = [
+      { type: "PLANNER_RESPONSE", tool_calls: [{ id: "a", name: "read" }, { id: "b", name: "read" }, { id: "c", name: "list" }] },
+      { type: "TOOL_RESULT", tool_call_id: "b", content: "second" },
+      { type: "GENERIC", tool_call_id: "unknown", content: "unrelated" },
+      { type: "GENERIC", content: "first" },
+      { type: "TOOL_RESULT", content: "third" },
+    ];
+    const { entries } = parseAgyTranscript(rows.map((r) => JSON.stringify(r)).join("\n"));
+    expect(entries.slice(1).map((e) => [e.toolCallId, e.toolName, e.rawText])).toEqual([
+      ["b", "read", "second"], ["unknown", undefined, "unrelated"], ["a", "read", "first"], ["c", "list", "third"],
+    ]);
+  });
   it("extracts path events for Antigravity built-in tools and PascalCase arguments", () => {
     const rel = (p: string) => (p.startsWith("/") ? p.replace(/^\/repo\//, "") : p);
     const r = { cwd: "/repo", rel };
@@ -416,6 +430,49 @@ describe("Antigravity (agy) memory-only MCP server & hooks", () => {
     }
   });
 
+  it("rejects unknown or evicted explicit conversations instead of falling back or reopening", async () => {
+    const r = await rig();
+    try {
+      await r.hook("SessionStart");
+      const id = r.conversationId;
+      for (let i = 1; i <= 16; i++) {
+        r.now.t++;
+        await r.hook("SessionStart", { conversationId: `other-${i}` });
+      }
+      for (const session of [id, "unknown"]) {
+        expect(await request(r.server.socket, { kind: "tool", name: "search", params: { query: "abc" }, session }, 1000)).toMatchObject({ isError: true, text: expect.stringContaining("not open") });
+        expect(await request(r.server.socket, { kind: "aux-bash", command: "git status", session }, 1000)).toMatchObject({ decision: "deny" });
+        expect(await r.server.command("status", session)).toContain("not open");
+        expect(await r.server.longCommand("maintain", session)).toContain("not open");
+      }
+      expect(r.server.session!.id).toBe("other-16");
+      expect(await r.server.command("status", "other-1")).toContain("realctx2");
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("delivers a background notice to its still-open conversation after focus switches", async () => {
+    const r = await rig();
+    let release!: () => void;
+    const held = new Promise<null>((resolve) => { release = () => resolve(null); });
+    try {
+      await r.hook("SessionStart");
+      const a = r.server.session!;
+      a.host.memory!.enqueue({ kind: "idle-harvest", sessionId: "previous", harness: "agy", data: { records: [{ id: "t:aaaa1111", text: "The database has a users table." }] } });
+      r.aux.on("palim", () => held);
+      expect(await r.server.longCommand("maintain", a.id, 50)).toContain("in the background");
+      await r.hook("SessionStart", { conversationId: "other" });
+      release();
+      const finished = (msg: string) => msg.includes("maintain finished:");
+      for (let i = 0; i < 200 && !a.adapter.notices.some(finished); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(a.adapter.notices.some(finished)).toBe(true);
+      expect(r.server.session!.adapter.notices.some(finished)).toBe(false);
+    } finally {
+      release();
+      await r.close();
+    }
+  });
   it("keeps multiple concurrent conversations open in one AgyServer and evicts overlay entries when transcript omits tool_calls[].id", async () => {
     const r = await rig();
     try {

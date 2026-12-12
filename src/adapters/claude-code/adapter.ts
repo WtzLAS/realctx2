@@ -11,7 +11,7 @@ import type { Config } from "../../core/config.ts";
 import type { Telemetry } from "../../core/telemetry.ts";
 import type { AuxSessionRunner, CommandDef, CommitBatch, EntryView, GuidanceMessage, HarnessAdapter, ModelPricing, SessionRecord, ToolCallView, ToolDef } from "../../core/types.ts";
 import { randomId8 } from "../../util/ids.ts";
-import { estimateTokens } from "../../util/text.ts";
+import { makeEntry, mergeInjected } from "../transcript.ts";
 import type { SessionLog } from "./state.ts";
 import { assistantTextId, assistantToolsId, resultId, type TranscriptReader, userId } from "./transcript.ts";
 
@@ -34,11 +34,6 @@ export function responseText(toolName: string, response: unknown): string {
   } catch {
     return "";
   }
-}
-
-function makeEntry(e: Partial<EntryView> & Pick<EntryView, "id" | "kind" | "role" | "rawText" | "timestamp">): EntryView {
-  const tokens = estimateTokens(e.rawText) + (e.toolCalls ? estimateTokens(JSON.stringify(e.toolCalls.map((c) => [c.name, c.args]))) : 0);
-  return { text: e.rawText, omitted: false, edited: false, tokens, rawTokens: tokens, rawToolCalls: e.toolCalls, ...e };
 }
 
 export interface ClaudeAdapterOptions {
@@ -145,24 +140,7 @@ export class ClaudeAdapter implements HarnessAdapter {
       return true;
     });
     const entries = [...t.entries, ...this.overlay];
-    // guidance realctx2 injected sits right after the entry that was last at the time
-    const index = new Map(entries.map((e, i) => [e.id, i]));
-    const placed: Array<{ at: number; seq: number; e: EntryView }> = [];
-    this.log.messages.forEach((m, seq) => {
-      const at = m.after === "" ? -1 : (index.get(m.after) ?? entries.length);
-      placed.push({ at, seq, e: makeEntry({ id: m.id, kind: "custom_message", role: "user", rawText: m.content, timestamp: m.timestamp, customType: m.customType, details: m.details }) });
-    });
-    const out: EntryView[] = [];
-    let compactedAt = -1;
-    const before = placed.filter((p) => p.at === -1).sort((a, b) => a.seq - b.seq);
-    for (const p of before) out.push(p.e);
-    entries.forEach((e, i) => {
-      if (i === t.compactedAt) compactedAt = out.length;
-      out.push(e);
-      for (const p of placed) if (p.at === i) out.push(p.e);
-    });
-    for (const p of placed) if (p.at >= entries.length) out.push(p.e);
-    return { entries: out, compactedAt, requestTokens: t.lastRequestTokens };
+    return { ...mergeInjected(entries, this.log.messages, t.compactedAt), requestTokens: t.lastRequestTokens };
   }
 
   /** The context as Claude Code holds it: from its latest compaction summary on. */

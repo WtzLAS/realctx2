@@ -6,7 +6,7 @@
  * `GENERIC`, `SYSTEM_MESSAGE`, …). Tool calls appear on `PLANNER_RESPONSE.tool_calls` and their
  * outputs follow as subsequent `GENERIC` steps in order.
  */
-import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { TranscriptCache, TranscriptEntries } from "../transcript.ts";
 import type { EntryView, ToolCallView } from "../../core/types.ts";
 import { estimateTokens } from "../../util/text.ts";
 
@@ -75,118 +75,95 @@ export interface ParsedAgyTranscript {
   lastModel: string | null;
 }
 
-/** Parse Antigravity `transcript.jsonl` text into realctx2 `EntryView` records. */
-export function parseAgyTranscript(text: string): ParsedAgyTranscript {
-  const out: EntryView[] = [];
+function createParser() {
+  const out = new TranscriptEntries();
   let lastRequestTokens: number | null = null;
   let lastModel: string | null = null;
   const pendingCalls: Array<{ id: string; name: string }> = [];
   let seq = 0;
 
-  for (const raw of text.split("\n")) {
-    if (!raw.trim()) continue;
-    let line: AgyStepLine;
-    try {
-      line = JSON.parse(raw) as AgyStepLine;
-    } catch {
-      continue; // partial line being flushed
-    }
-    const idx = typeof line.step_index === "number" ? line.step_index : seq++;
-    const ts = line.created_at ?? "";
-    const type = line.type ?? "";
-
-    if (type === "USER_INPUT") {
-      const body = unwrapUserRequest(line.content ?? line.text ?? "");
-      if (!body) continue;
-      pendingCalls.length = 0;
-      out.push(entry({ id: agyUserId(idx), kind: "user", role: "user", rawText: body, timestamp: ts }));
-      continue;
-    }
-
-    if (type === "PLANNER_RESPONSE") {
-      if (typeof line.model === "string" && line.model) lastModel = line.model;
-      const inTok = typeof line.input_tokens === "number" ? line.input_tokens : 0;
-      const cacheTok = typeof line.cache_read_tokens === "number" ? line.cache_read_tokens : 0;
-      const outTok = typeof line.output_tokens === "number" ? line.output_tokens : 0;
-      if (inTok || cacheTok || outTok) lastRequestTokens = inTok + cacheTok + outTok;
-
-      const body = (line.response ?? line.content ?? line.text ?? "").trim();
-      const thinking = typeof line.thinking === "string" ? estimateTokens(line.thinking) : 0;
-      const calls: ToolCallView[] = [];
-      if (Array.isArray(line.tool_calls)) {
-        line.tool_calls.forEach((tc, i) => {
-          const id = tc.id || `agy_tc_${idx}_${i}`;
-          const name = String(tc.name ?? "");
-          calls.push({ id, name, args: normalizeArgs(tc.args) });
-          pendingCalls.push({ id, name });
-        });
+  function append(text: string): void {
+    for (const raw of text.split("\n")) {
+      if (!raw.trim()) continue;
+      let line: AgyStepLine;
+      try {
+        line = JSON.parse(raw) as AgyStepLine;
+      } catch {
+        continue; // partial line being flushed
       }
-      if (!body && !calls.length) continue;
-      const extra = thinking + (calls.length ? estimateTokens(JSON.stringify(calls.map((c) => [c.name, c.args]))) : 0);
-      out.push(entry({ id: agyAssistantId(idx), kind: "assistant", role: "assistant", rawText: body, timestamp: ts, toolCalls: calls.length ? calls : undefined }, extra));
-      continue;
-    }
+      const idx = typeof line.step_index === "number" ? line.step_index : seq++;
+      const ts = line.created_at ?? "";
+      const type = line.type ?? "";
 
-    if (type === "GENERIC" || type === "TOOL_RESULT") {
-      if (line.source === "SYSTEM") continue;
-      const body = (line.content ?? line.text ?? "").trim();
-      const matched = line.tool_call_id
-        ? { id: line.tool_call_id, name: line.tool_name ?? pendingCalls.find((c) => c.id === line.tool_call_id)?.name ?? "" }
-        : pendingCalls.shift();
-      if (!matched && !body) continue;
-      const callId = matched?.id ?? `step_${idx}`;
-      out.push(
-        entry({
-          id: agyResultId(callId),
-          kind: "toolResult",
-          role: "tool",
-          rawText: body,
-          timestamp: ts,
-          toolCallId: callId,
-          toolName: matched?.name || line.tool_name,
-          isError: Boolean(line.error) || line.status === "ERROR",
-        }),
-      );
+      if (type === "USER_INPUT") {
+        const body = unwrapUserRequest(line.content ?? line.text ?? "");
+        if (!body) continue;
+        pendingCalls.length = 0;
+        out.push(entry({ id: agyUserId(idx), kind: "user", role: "user", rawText: body, timestamp: ts }));
+        continue;
+      }
+
+      if (type === "PLANNER_RESPONSE") {
+        if (typeof line.model === "string" && line.model) lastModel = line.model;
+        const inTok = typeof line.input_tokens === "number" ? line.input_tokens : 0;
+        const cacheTok = typeof line.cache_read_tokens === "number" ? line.cache_read_tokens : 0;
+        const outTok = typeof line.output_tokens === "number" ? line.output_tokens : 0;
+        if (inTok || cacheTok || outTok) lastRequestTokens = inTok + cacheTok + outTok;
+
+        const body = (line.response ?? line.content ?? line.text ?? "").trim();
+        const thinking = typeof line.thinking === "string" ? estimateTokens(line.thinking) : 0;
+        const calls: ToolCallView[] = [];
+        if (Array.isArray(line.tool_calls)) {
+          line.tool_calls.forEach((tc, i) => {
+            const id = tc.id || `agy_tc_${idx}_${i}`;
+            const name = String(tc.name ?? "");
+            calls.push({ id, name, args: normalizeArgs(tc.args) });
+            pendingCalls.push({ id, name });
+          });
+        }
+        if (!body && !calls.length) continue;
+        const extra = thinking + (calls.length ? estimateTokens(JSON.stringify(calls.map((c) => [c.name, c.args]))) : 0);
+        out.push(entry({ id: agyAssistantId(idx), kind: "assistant", role: "assistant", rawText: body, timestamp: ts, toolCalls: calls.length ? calls : undefined }, extra));
+        continue;
+      }
+
+      if (type === "GENERIC" || type === "TOOL_RESULT") {
+        if (line.source === "SYSTEM") continue;
+        const body = (line.content ?? line.text ?? "").trim();
+        const index = line.tool_call_id ? pendingCalls.findIndex((c) => c.id === line.tool_call_id) : 0;
+        const matched = index < 0 ? undefined : pendingCalls.splice(index, 1)[0];
+        if (!matched && !line.tool_call_id && !body) continue;
+        const callId = line.tool_call_id || matched?.id || `step_${idx}`;
+        out.push(
+          entry({
+            id: agyResultId(callId),
+            kind: "toolResult",
+            role: "tool",
+            rawText: body,
+            timestamp: ts,
+            toolCallId: callId,
+            toolName: line.tool_name || matched?.name,
+            isError: Boolean(line.error) || line.status === "ERROR",
+          }),
+        );
+      }
     }
   }
 
-  // deduplicate by id, keeping the latest occurrence
-  const last = new Map<string, number>();
-  out.forEach((e, i) => last.set(e.id, i));
-  const unique = out.filter((e, i) => last.get(e.id) === i);
-  return { entries: unique, lastRequestTokens, lastModel };
+  function snapshot(): ParsedAgyTranscript {
+    return { entries: out.snapshot(), lastRequestTokens, lastModel };
+  }
+  return { append, snapshot };
 }
 
-/** Reads an Antigravity transcript file, re-parsing only when its size or mtime changed. */
-export class AgyTranscriptReader {
-  private cache: { path: string; size: number; mtimeMs: number; parsed: ParsedAgyTranscript } | null = null;
+export function parseAgyTranscript(text: string): ParsedAgyTranscript {
+  const parser = createParser();
+  parser.append(text);
+  return parser.snapshot();
+}
 
-  read(path: string | undefined): ParsedAgyTranscript {
-    const empty: ParsedAgyTranscript = { entries: [], lastRequestTokens: null, lastModel: null };
-    if (!path) return empty;
-    let st: { size: number; mtimeMs: number };
-    try {
-      st = statSync(path);
-    } catch {
-      return empty;
-    }
-    if (this.cache && this.cache.path === path && this.cache.size === st.size && this.cache.mtimeMs === st.mtimeMs) return this.cache.parsed;
-    let text = "";
-    try {
-      const fd = openSync(path, "r");
-      try {
-        const size = fstatSync(fd).size;
-        const buf = Buffer.alloc(size);
-        readSync(fd, buf, 0, size, 0);
-        text = buf.toString("utf8");
-      } finally {
-        closeSync(fd);
-      }
-    } catch {
-      return empty;
-    }
-    const parsed = parseAgyTranscript(text);
-    this.cache = { path, size: st.size, mtimeMs: st.mtimeMs, parsed };
-    return parsed;
+export class AgyTranscriptReader extends TranscriptCache<ParsedAgyTranscript> {
+  constructor() {
+    super(createParser);
   }
 }
