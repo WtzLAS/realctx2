@@ -13,7 +13,7 @@ import { randomId8 } from "../util/ids.ts";
 import { scanSecrets } from "../util/secrets.ts";
 import { clamp, contentHash, daysBetween, extractSignature, looksLikePath, makeTitle, sanitize, verifyQuote } from "../util/text.ts";
 import { reviveNode } from "./lifecycle.ts";
-import { type MemoryServices, TIMEOUTS, UNCALIBRATED } from "./services.ts";
+import { type MemoryServices, TIMEOUTS } from "./services.ts";
 import type { Encoded, SimMode } from "./similarity.ts";
 import { recentUses, strengthAt, V0 } from "./strength.ts";
 import { capUrgency, defaultUrgency, pickUrgency, urgencyQuestion } from "./urgency.ts";
@@ -25,7 +25,7 @@ export interface Candidate {
   origin: Origin;
   /** Scope named by the main model or the user; otherwise the decision model routes. */
   scope?: ScopeName;
-  /** Used when routing has no answer (default: personal inside a project, global outside). */
+  /** Used when routing has no answer (default: project inside a project, global outside). */
   defaultScope?: ScopeName;
   urgency?: Urgency;
   urgencyBy?: MemoryNode["urgencyBy"];
@@ -56,6 +56,7 @@ export interface Candidate {
   /** Initial strength override (operators: fused strength). */
   strength?: number;
   decayDivisor?: number;
+  inheritedSensitivity?: MemoryNode["sensitivity"];
   skipConflicts?: boolean;
   skipDedup?: boolean;
   /** Never let the decision model discard it (explicit requests, instruction items). */
@@ -63,6 +64,7 @@ export interface Candidate {
 }
 
 export interface WriteResult {
+  projectRoot?: string;
   status: "created" | "merged" | "discarded" | "failed";
   id?: string;
   scope?: ScopeName;
@@ -95,15 +97,14 @@ interface Prepared {
   triggers?: MemoryNode["triggers"];
 }
 
-const BREADTH: Record<ScopeName, number> = { personal: 0, shared: 1, global: 2 };
 const OMEGA = 0.5; // importance reduction on compatible overlap
 const RHO_S = 1.0; // suppression rate on supersession
 const W_AGE_DAYS = 30;
 const LEXICAL_CONFLICT_MIN = 0.2; // trigram Jaccard: prunes BM25 hits that only share stop words
 
-/** Narrower scopes never mutate broader ones (§6.3.2 step 9). */
+/** Automatic mutations never cross scope boundaries (§6.3.2 step 9). */
 function mayMutate(writer: ScopeName, target: ScopeName): boolean {
-  return BREADTH[target] <= BREADTH[writer];
+  return target === writer;
 }
 
 export class MemoryWriter {
@@ -131,7 +132,7 @@ export class MemoryWriter {
         this.s.telemetry?.event("write.failed", { error: r.reason });
       }
       if (p.redacted) r.redacted = true;
-      r.sensitivity = p.sensitivity;
+      r.sensitivity = r.id && r.scope ? this.s.graph.getIn(r.scope, r.id)?.sensitivity ?? p.sensitivity : p.sensitivity;
       if (p.reroutedFrom && r.status !== "discarded") r.reroutedFrom = p.reroutedFrom;
       results.push(r);
       // one commit per memory write (§7.5); later candidates of the batch see this one
@@ -170,7 +171,7 @@ export class MemoryWriter {
   private prepare(c: Candidate): Prepared {
     // 4. safety scan first, so nothing downstream ever sees the secret
     const scan = scanSecrets(sanitize(c.text).trim());
-    let personal = scan.findings.length > 0 || scan.pii.length > 0;
+    let personal = c.inheritedSensitivity === "personal" || scan.findings.length > 0 || scan.pii.length > 0;
     const text = scan.redacted.replace(/\n{3,}/g, "\n\n");
     const kind: Kind = c.kind && KINDS.includes(c.kind) ? c.kind : "fact";
     const titleScan = scanSecrets(sanitize(c.title?.trim() || makeTitle(text)));
@@ -188,7 +189,7 @@ export class MemoryWriter {
       evidence.push({ quote: q.redacted, source: { type: e.source.type, ref: sanitize(e.source.ref) }, time: e.time, verified });
     }
     // 3. action signature
-    const signature = extractSignature([text, ...evidence.map((e) => e.quote)].join("\n"), [...(c.artifacts ?? []), ...(c.commands ?? [])].map((a) => sanitize(a)));
+    const signature = extractSignature([text, ...evidence.filter((e) => e.source.type !== "memory").map((e) => e.quote)].join("\n"), [...(c.artifacts ?? []), ...(c.commands ?? [])].map((a) => sanitize(a)));
     const triggers: MemoryNode["triggers"] = {};
     if (c.commands?.length) triggers.commands = [...new Set(c.commands.map((x) => x.trim().replace(/\s+/g, " ")).filter(Boolean))];
     const on = new Set<TriggerAction>(c.triggersOn ?? []);
@@ -213,16 +214,16 @@ export class MemoryWriter {
   // ───────────── step 5: scope routing and urgency
   private fallbackScope(p: Prepared): ScopeName | null {
     const g = this.s.graph;
-    const want = p.c.defaultScope ?? (g.has("personal") ? "personal" : "global");
+    const want = p.c.defaultScope ?? (g.has("project") ? "project" : "global");
     if (g.has(want) && g.writable(want)) return want;
-    for (const s of ["personal", "global"] as ScopeName[]) if (g.has(s) && g.writable(s)) return s;
+    for (const s of ["project", "global"] as ScopeName[]) if (g.has(s) && g.writable(s)) return s;
     return null;
   }
 
   private async route(prepared: Prepared[], signal?: AbortSignal): Promise<void> {
     const g = this.s.graph;
     const cfg = this.s.cfg.memory.routing;
-    const inProject = g.has("personal");
+    const inProject = g.has("project");
     const questions: DecisionQuestion[] = [];
     const items: Array<{ id: string; kind: string; text: string; paths?: string[] }> = [];
     prepared.forEach((p, i) => {
@@ -239,7 +240,7 @@ export class MemoryWriter {
       if (needScope) {
         const options = [
           { value: "global", description: "true for the user across projects" },
-          ...(inProject ? [{ value: "project_shared", description: "true for anyone working on this repo" }, { value: "project_personal", description: "about this user's setup or work in this repo" }] : []),
+          ...(inProject ? [{ value: "project", description: "specific to this project" }] : []),
           ...(p.c.keep ? [] : [{ value: "discard", description: "not worth remembering" }]),
         ];
         questions.push({ kind: "choice", name: `scope.${id}`, instructions: `Where does memory ${id} belong?`, options });
@@ -255,9 +256,7 @@ export class MemoryWriter {
       if (p.discard) return;
       const id = `c${i}`;
       if (p.c.scope !== undefined) {
-        // the named scope is used as is, except that personal-sensitivity memories never go shared
         let scope: ScopeName | null = p.c.scope;
-        if (scope === "shared" && p.sensitivity === "personal") scope = "personal";
         if (!g.has(scope) || !g.writable(scope)) scope = this.fallbackScope(p);
         if (!scope) p.discard = "no writable scope";
         else {
@@ -274,9 +273,8 @@ export class MemoryWriter {
           if (fb) p.scope = fb;
           else p.discard = "no writable scope";
         } else if (!p.c.keep && (probs.discard ?? 0) >= cfg.discard) p.discard = "not worth remembering";
-        else if ((probs.project_shared ?? 0) >= (answers[`scope.${id}`]?.calibrated === false ? Math.max(cfg.shared, UNCALIBRATED.sharedRouting) : cfg.shared) && p.sensitivity === "normal" && sensitive !== null && sensitive < 0.2 && g.has("shared") && g.writable("shared")) p.scope = "shared";
         else if (p.kind !== "episode" && (probs.global ?? 0) >= cfg.global && !hasRepoPaths && g.writable("global")) p.scope = "global";
-        else if (inProject && g.writable("personal")) p.scope = "personal";
+        else if (inProject && g.writable("project")) p.scope = "project";
         else if ((probs.global ?? 0) >= 0.5 && g.writable("global")) p.scope = "global";
         else if (p.c.keep) {
           const fb = this.fallbackScope(p);
@@ -336,12 +334,12 @@ export class MemoryWriter {
       const h = g.handle(scope);
       if (!h.index) continue;
       const ok = (id: string) => {
-        const n = h.store.sd.getNode(id);
+        const n = g.getIn(scope, id);
         return !!n && statuses.includes(n.status);
       };
       const lists = [this.s.sim.searchVectors(h.index.vectors, enc, { limit: 8, filter: ok }).hits, h.index.bm25(text, { limit: 5, statuses })];
       for (const hit of rrf(lists).slice(0, 10)) {
-        const node = h.store.sd.getNode(hit.id);
+        const node = g.getIn(scope, hit.id);
         if (!node || !statuses.includes(node.status)) continue;
         // without vectors the comparison is lexical, on the memory text itself
         const pair = this.s.sim.pair(h, { ...enc, text }, node.id, node.text);
@@ -367,6 +365,7 @@ export class MemoryWriter {
     for (const a of p.anchors) sd.setAnchor(node.id, a);
     sd.addStrengthEvent(node.id, this.reinforceEvent(node));
     const patch: Parameters<typeof sd.patchNode>[1] = { lastAccessAt: now };
+    if (p.sensitivity === "personal") patch.sensitivity = "personal";
     // an explicit urgency on a merge is an override (§6.10.4: moving down happens only this way)
     if (p.c.urgency !== undefined && p.urgency && p.urgency !== node.urgency) {
       patch.urgency = p.urgency;
@@ -444,11 +443,11 @@ export class MemoryWriter {
     const enc = await sim.encode(text, "document", signal);
     if (!p.c.skipDedup) {
       // dormant nodes revive on an exact content match or a high-confidence lexical hit (§6.5.4)
-      const exact = sd.allNodes().find((n) => n.contentHash === probe.contentHash && n.kind === p.kind && (n.status === "active" || n.status === "dormant"));
+      const exact = sd.allNodes().find((n) => g.getIn(scope, n.id) && n.contentHash === probe.contentHash && n.kind === p.kind && (n.status === "active" || n.status === "dormant"));
       if (exact) return this.mergeInto({ scope, node: exact }, p, touched);
       if (h.index) {
         for (const hit of h.index.bm25(p.text, { limit: 3, statuses: ["dormant"] })) {
-          const n = sd.getNode(hit.id);
+          const n = g.getIn(scope, hit.id);
           if (n && n.kind === p.kind && sim.pair(h, { text: p.text }, n.id, n.text).sim >= sim.threshold("dedup", "lexical")) return this.mergeInto({ scope, node: n }, p, touched);
         }
       }
@@ -531,7 +530,15 @@ export class MemoryWriter {
       if (!mayMutate(scope, old.scope) || !g.writable(old.scope) || old.node.pinned) continue;
       const merged = await this.mergeTexts(node, old.node, signal);
       if (!merged) continue; // fail-safe: both stay, as compatible
-      node = { ...node, title: merged.title, text: merged.text, contentHash: contentHash(merged.text), evidence: dedupeEvidence([...node.evidence, ...old.node.evidence]), signature: [...new Set([...node.signature, ...old.node.signature])].slice(0, 48) };
+      const combined = this.prepare({
+        ...p.c, title: merged.title, text: merged.text,
+        evidence: dedupeEvidence([...node.evidence, ...old.node.evidence]),
+      });
+      if (!combined.text) continue;
+      const sensitive = [node.sensitivity, old.node.sensitivity, combined.sensitivity].includes("personal");
+      node = { ...node, title: combined.title, text: combined.text, contentHash: contentHash(combined.text),
+        evidence: combined.evidence, sensitivity: sensitive ? "personal" : "normal",
+        signature: [...new Set([...combined.signature, ...node.signature, ...old.node.signature])].slice(0, 48) };
       absorbed.push(old);
     }
     sd.insertNode(node);

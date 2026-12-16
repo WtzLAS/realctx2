@@ -18,7 +18,7 @@ import { errMsg } from "../util/errors.ts";
 import { ensureDir } from "../util/fs.ts";
 import { warmModelCatalog } from "./catalog.ts";
 import { type Config, type DecisionProviderConfig, Layout, loadConfig, type ProjectOverrideReport } from "./config.ts";
-import { type ProjectInfo, resolveProject } from "./project.ts";
+import { type ProjectInfo, projectConfigDir, resolveProject } from "./project.ts";
 import { Telemetry } from "./telemetry.ts";
 import type { AuxSessionRunner, Clock, CommandDef, CommitBatch, DecisionClient, EmbeddingClient, EntryView, HarnessAdapter, SessionRecord, ToolDef } from "./types.ts";
 import { emptyBatch } from "./types.ts";
@@ -31,7 +31,7 @@ export interface HostOptions {
   sessionFile?: string;
   /** Ancestor session blob directories (for `/fork` sessions so `recall(o:…)` finds parent blobs). */
   parentBlobDirs?: string[];
-  /** Whether project-local files may be loaded: the shared store and project config (§7.12). */
+  /** Whether project-local files may be loaded: legacy migration and project config (§7.12). */
   trusted: boolean;
   /** Sub-sessions and subagents: path memories, the gate and the tools, but no Janus or Precip (§4.6.7). */
   light?: boolean;
@@ -115,8 +115,8 @@ export class Host {
     this.fetchImpl = o.fetch;
     this.onDecisionConfig = o.onDecisionConfig;
     this.layout = o.layout ?? new Layout();
-    this.project = resolveProject(o.cwd);
-    const loaded = o.cfg ? { config: o.cfg, overrides: { applied: [], ignored: [] } as ProjectOverrideReport } : loadConfig(this.layout, this.project.sharedDir, o.trusted);
+    this.project = resolveProject(o.cwd, this.layout);
+    const loaded = o.cfg ? { config: o.cfg, overrides: { applied: [], ignored: [] } as ProjectOverrideReport } : loadConfig(this.layout, projectConfigDir(this.layout, this.project), o.trusted);
     this.cfg = loaded.config;
     this.overrides = loaded.overrides;
     this.configMtime = this.mtime();
@@ -204,7 +204,7 @@ export class Host {
     const m = this.mtime();
     if (m === this.configMtime) return false;
     this.configMtime = m;
-    const next = loadConfig(this.layout, this.project.sharedDir, this.trusted).config.providers.decision;
+    const next = loadConfig(this.layout, projectConfigDir(this.layout, this.project), this.trusted).config.providers.decision;
     if (sameJson(next, this.cfg.providers.decision)) return false;
     this.cfg.providers.decision = next;
     if (this.decision instanceof ResilientDecisionClient) {
@@ -221,7 +221,7 @@ export class Host {
    * and re-syncs the decision endpoint and pi classifier registration when changed.
    */
   reloadConfig(): void {
-    const loaded = loadConfig(this.layout, this.project.sharedDir, this.trusted);
+    const loaded = loadConfig(this.layout, projectConfigDir(this.layout, this.project), this.trusted);
     const prevDecision = this.cfg.providers.decision;
     const prevDecisionBudget = this.cfg.budgets.dailyDecisionTokens;
     const prevEmbedding = this.cfg.providers.embedding;

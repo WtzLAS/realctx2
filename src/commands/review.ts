@@ -425,8 +425,8 @@ export class ReviewSession implements ReviewModel {
       }
       case "strategy": {
         const s = strategyText(e.proposal);
-        out.push(`Shared strategy proposal · ${day(String(e.proposal.at ?? ""))}`, "", `Evolution (sharedStrategy "propose") would run ${s.op} on the ${String(e.proposal.scope ?? "?")} store:`, ...indent(s.summary));
-        out.push("", "Proposals are not applied from here: set evolution's shared strategy to auto to let it commit such edits. Dismissing drops the proposal.");
+        out.push(`Legacy strategy proposal · ${day(String(e.proposal.at ?? ""))}`, "", `Evolution would run ${s.op} on the ${String(e.proposal.scope ?? "?")} store:`, ...indent(s.summary));
+        out.push("", "Legacy proposals are read-only. Dismissing drops the proposal.");
         out.push("", "Raw", ...indent(JSON.stringify(e.proposal, null, 2)));
         break;
       }
@@ -1125,7 +1125,7 @@ export function listText(mem: MemoryRuntime, entries: readonly ReviewEntry[], on
     if (only.length && (info.filter === null || !only.includes(info.filter))) continue;
     add(info.section, entries.flatMap((e) => (e.kind === "flagged" && e.flags.includes(flag) ? [line(e.ref, flagNote(mem, e.ref, flag))] : [])));
   }
-  add("Shared strategy proposals", entries.flatMap((e) => (e.kind === "strategy" ? [`  ${strategyText(e.proposal).op} in ${String(e.proposal.scope ?? "?")}: ${oneLine(strategyText(e.proposal).summary, 200)}`] : [])));
+  add("Legacy strategy proposals", entries.flatMap((e) => (e.kind === "strategy" ? [`  ${strategyText(e.proposal).op} in ${String(e.proposal.scope ?? "?")}: ${oneLine(strategyText(e.proposal).summary, 200)}`] : [])));
   if (!sections.length) return "Nothing to review.";
   sections.push("Act on an item with: /realctx2 review approve <id> · review dismiss <id> · pin <id> · rules edit <id> · urgency <id> <level> · forget <id>. In pi, /realctx2 review opens an interactive screen.");
   return sections.join("\n\n");

@@ -5,6 +5,7 @@ import type { AuxSessionRunner, Clock, DecisionClient } from "../core/types.ts";
 import type { TurnIndex } from "../storage/turnindex.ts";
 import type { MemoryGraph } from "./graph.ts";
 import type { SessionAccounting } from "./accounting.ts";
+import type { ProjectDirectory } from "./projects.ts";
 import type { PathTracker } from "./paths.ts";
 import type { Similarity } from "./similarity.ts";
 
@@ -14,6 +15,7 @@ export interface MemoryServices {
   graph: MemoryGraph;
   sim: Similarity;
   paths: PathTracker;
+  projects?: ProjectDirectory;
   decision: DecisionClient;
   /** Aux LLM access through the harness; null where no model access exists (detached worker). */
   aux: AuxSessionRunner | null;
@@ -29,4 +31,4 @@ export interface MemoryServices {
 /** Decision timeouts by call site (§9.1.5). Janus's is configurable: `janus.timeoutMs`. */
 export const TIMEOUTS = { gate: 1500, routing: 5000, conflict: 5000, attribution: 10_000, teacher: 10_000, check: 10_000 } as const;
 /** Stricter thresholds for uncalibrated (aux-emulated) answers (§9.1.4). */
-export const UNCALIBRATED = { tauClose: 0.9, sharedRouting: 0.95, proactiveGate: 0.7 } as const;
+export const UNCALIBRATED = { tauClose: 0.9, proactiveGate: 0.7 } as const;

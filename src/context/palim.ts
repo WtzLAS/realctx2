@@ -436,11 +436,11 @@ export class Palim {
     const state = this.state;
     job.promise = this.track(
       (async () => {
-        const out = await this.consolidator.ripple({ text: open.map((r) => r.text!).join("\n\n"), carry: open.flatMap((r) => r.knowledge ?? []), telos: state.stack.map((i) => i.label) });
+        const out = await this.consolidator.ripple({ text: open.map((r) => r.text!).join("\n\n"), carry: open.flatMap((r) => r.knowledge ?? []), telos: state.activeStack.map((i) => i.label) });
         if (!out) return null;
         const id = this.consolidator.newId(state);
         const text = renderPalim(id, out.narrative, out.knowledge);
-        const record: ConsolidationRecord = { id, kind: "palim", anchorId: open[0]!.anchorId, children: open.map((r) => ({ id: r.id })), telos: state.stack.map((i) => i.label), tokensBefore: tokens, tokensAfter: estimateTokens(text), model: this.adapter.modelName(), createdAt: this.now(), text, knowledge: out.knowledge, shadow: true };
+        const record: ConsolidationRecord = { id, kind: "palim", anchorId: open[0]!.anchorId, children: open.map((r) => ({ id: r.id })), telos: state.activeStack.map((i) => i.label), tokensBefore: tokens, tokensAfter: estimateTokens(text), model: this.adapter.modelName(), createdAt: this.now(), text, knowledge: out.knowledge, shadow: true };
         return { record, edits: [], spanIds: [], fingerprint: "", text } satisfies ReplacePlan;
       })(),
     ).then(

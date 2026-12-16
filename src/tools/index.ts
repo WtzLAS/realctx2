@@ -16,7 +16,13 @@ export { AUX_TOOL_KEYS, MEMORY_TOOL_KEYS, TOOL_KEYS, type ToolEnv, type ToolKey,
 
 const ID_DESC = "An ID as shown in context, with or without brackets: m:… (memory), t:… (consolidated turns), r:… (raw turn) or o:… (stored tool output).";
 
-function schemas(aux: boolean): Record<ToolKey, JSONSchema> {
+function schemas(aux: boolean, maxDepth: number): Record<ToolKey, JSONSchema> {
+  const purpose = {
+    label: { type: "string", description: 'Short purpose (at most 12 words) — name a purpose, not an action (e.g. "Find why login is flaky", not "Run the tests").' },
+    reason: { type: "string", description: "Why this purpose now, in one sentence." },
+    done: { type: "string", description: "Observable condition in the transcript that means this purpose is complete." },
+    give_up: { type: "string", description: "Optional observable condition that means giving up or escalating." },
+  };
   return {
     search: {
       type: "object",
@@ -27,7 +33,8 @@ function schemas(aux: boolean): Record<ToolKey, JSONSchema> {
         in: { type: "array", items: { type: "string", enum: ["memory", "turns"] }, description: "Where to look. Default: both long-term memory and earlier turns." },
         where: { type: "string", enum: ["session", "project"], description: 'Turns of this session (default) or of every earlier session of this project ("project").' },
         ...(aux ? {} : { mode: { type: "string", enum: ["quick", "thorough"], description: '"quick" (default) is one fast lookup. "thorough" plans several queries and builds evidence cards; use it for multi-part or historical questions.' } }),
-        scopes: { type: "array", items: { type: "string", enum: ["global", "personal", "shared"] }, description: "Restrict memory search to these scopes." },
+        project_root: { type: "string", description: "Restrict memory to one known local project root (absolute path or . for current). Default: search all known projects. Turns stay in this project." },
+        scopes: { type: "array", items: { type: "string", enum: ["global", "project"] }, description: "Restrict memory search to these scopes." },
         path: { type: "string", description: "A repository path: boosts memories anchored there and lists the rules in force at it." },
         history: { type: "boolean", description: "Include superseded memories, with ⟂ markers." },
         limit: { type: "integer", minimum: 1, maximum: 20, description: "Maximum hits per kind (default 8)." },
@@ -40,6 +47,7 @@ function schemas(aux: boolean): Record<ToolKey, JSONSchema> {
       required: ["id"],
       properties: {
         id: { type: "string", description: ID_DESC },
+        project_root: { type: "string", description: "For memory IDs, choose a known project root if the ID is ambiguous." },
         page: { type: "integer", minimum: 1, description: "Page of a long result (4,000 tokens per page). Default 1." },
         looking_for: { type: "string", description: "What you hope to find: picks the best-matching page when `page` is not given." },
       },
@@ -50,6 +58,7 @@ function schemas(aux: boolean): Record<ToolKey, JSONSchema> {
       required: ["id"],
       properties: {
         id: { type: "string", description: ID_DESC },
+        project_root: { type: "string", description: "For memory IDs, choose a known project root if the ID is ambiguous." },
         include: {
           type: "array",
           items: { type: "string", enum: ["evidence", "neighbors", "history", "sources", "anchors", "stats", "span", "knowledge", "attribution"] },
@@ -64,7 +73,9 @@ function schemas(aux: boolean): Record<ToolKey, JSONSchema> {
       properties: {
         text: { type: "string", description: "One fact, rule, preference or procedure, written to stand on its own without this conversation." },
         kind: { type: "string", enum: ["fact", "procedure", "preference", "rule", "concept", "episode"], description: "Default: fact." },
-        scope: { type: "string", enum: ["global", "personal", "shared"], description: "global: true for the user across projects. personal: this user's work in this repo. shared: true for anyone working on this repo (stored in the repository). Leave out when unsure." },
+        scope: { type: "string", enum: ["global", "project"], description: "global: true for the user across projects. project: local knowledge about one project. Leave out when unsure." },
+        project_root: { type: "string", description: "Target known project root. Otherwise inferred from paths or defaults to the current root." },
+        merge_from: { type: "array", minItems: 1, maxItems: 12, items: { type: "string" }, description: "Merge these memory IDs from known roots as evidence for the new project memory. Keep the sources unchanged; supply the combined fact in text." },
         paths: { type: "array", items: { type: "string" }, description: "Repository paths or globs the memory belongs to. A directory covers its subtree." },
         commands: { type: "array", items: { type: "string" }, description: 'Command patterns (globs over the command line) that should bring the memory up, e.g. "git push*".' },
         severity: { type: "string", enum: ["must", "should", "may", "info"], description: "For rules." },
@@ -79,7 +90,7 @@ function schemas(aux: boolean): Record<ToolKey, JSONSchema> {
       properties: {
         target: { type: "string", description: "A memory ID (m:…), or a description that matches exactly one memory." },
         reason: { type: "string", description: "Why it is wrong or obsolete. Stored with the retired memory." },
-        purge: { type: "boolean", description: "Permanently remove instead of retiring. Only when the user asked for permanent removal; refused for shared memories." },
+        purge: { type: "boolean", description: "Permanently remove instead of retiring. Only when the user asked for permanent removal." },
       },
     },
     intent: {
@@ -91,23 +102,15 @@ function schemas(aux: boolean): Record<ToolKey, JSONSchema> {
           type: "string",
           enum: ["open", "close", "shift", "update"],
           description:
-            'open: push a new root or sub-intent onto the stack. close: pop innermost intent(s) once done or abandoned (triggers consolidation). shift: atomically close innermost intent(s) and open the next purpose in one call. update: edit the innermost intent\'s label, reason, or conditions in place without closing it.',
+            "open: start one purpose (label and done) or a to-do list (intents). close: pop finished or abandoned intents and advance to the next to-do. shift: atomically close and replace with a new purpose (label and done). update: refine the current purpose in place.",
         },
-        label: {
-          type: "string",
-          description: 'Short purpose (at most 12 words) — name a purpose, not an action (e.g. "Find why login is flaky", not "Run the tests"). Required for open and shift.',
-        },
-        reason: {
-          type: "string",
-          description: "Why this purpose now, in one sentence.",
-        },
-        done: {
-          type: "string",
-          description: "Observable condition in the transcript that means this purpose is complete. Required for open and shift.",
-        },
-        give_up: {
-          type: "string",
-          description: "Optional observable condition that means giving up or escalating.",
+        ...purpose,
+        intents: {
+          type: "array",
+          minItems: 1,
+          maxItems: maxDepth,
+          items: { type: "object", additionalProperties: false, required: ["label", "done"], properties: purpose },
+          description: "For open only, instead of top-level purpose fields. List distinct to-dos in work order. The first is active; close starts the next. Each item uses one stack slot.",
         },
         outcome: {
           type: "string",
@@ -118,7 +121,7 @@ function schemas(aux: boolean): Record<ToolKey, JSONSchema> {
           type: "integer",
           minimum: 1,
           maximum: 20,
-          description: "Number of innermost intents to pop for close or shift (default: 1).",
+          description: "Number of intents (including queued to-dos) to pop for close or shift (default: 1).",
         },
         all: {
           type: "boolean",
@@ -150,7 +153,7 @@ export interface BuildOptions {
 export function buildTools(getEnv: () => ToolEnv | null, cfg: ToolEnv["cfg"], opts: BuildOptions = {}): ToolDef[] {
   const names = toolNames(cfg);
   const shown = toolNames(cfg, opts.displayPrefix ?? "");
-  const schema = schemas(opts.aux === true);
+  const schema = schemas(opts.aux === true, cfg.janus.maxDepth);
   const baseKeys = opts.aux ? AUX_TOOL_KEYS : opts.memoryOnly ? MEMORY_TOOL_KEYS : TOOL_KEYS;
   const keys = baseKeys.filter((k) => (k !== "remember" || cfg.tools.remember) && (k !== "forget" || cfg.tools.forget));
   const meta: Record<ToolKey, { label: string; description: string; snippet: string; guidelines: string[]; readOnly: boolean }> = {
@@ -192,10 +195,11 @@ export function buildTools(getEnv: () => ToolEnv | null, cfg: ToolEnv["cfg"], op
     intent: {
       label: "Manage intent stack",
       description:
-        "Maintain the nested intent stack (`open`, `close`, `shift`, `update`). Opening an intent records your purpose and completion condition and surfaces relevant memories and path rules; closing or shifting consolidates finished work to keep context clean.",
+        "Maintain the nested intent stack (`open`, `close`, `shift`, `update`). Open one intent or an ordered to-do list. The active intent surfaces relevant memories and path rules; closing or shifting consolidates finished work to keep context clean.",
       snippet: "Open, close, shift, or update the active intent stack",
       guidelines: [
         `Maintain the intent stack with ${shown.intent} whenever possible: open at the start of a task or distinct sub-goal, close when finished or abandoned, shift to move directly to the next purpose, or update to refine conditions.`,
+        `For a to-do list, call ${shown.intent} once with action "open" and intents: [{label, done}, …] in work order. Close each item to start the next.`,
         `Closing completed sub-intents lets realctx2 consolidate finished work automatically; keep labels purpose-oriented (≤12 words) with concrete, observable completion conditions.`,
       ],
       readOnly: false,

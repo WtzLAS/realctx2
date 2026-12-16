@@ -1,5 +1,5 @@
 /** Configuration (§9.4): defaults, the global file, and restricted project overrides. */
-import { readFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { readJson, writeJson } from "../util/fs.ts";
@@ -127,7 +127,7 @@ export interface Config {
       learn: { refitEvery: number; belowSample: number; maxStep: number };
     };
     proactive: { maxCards: number; maxTokens: number; gate: number; candidates: number };
-    routing: { shared: number; global: number; discard: number };
+    routing: { global: number; discard: number };
     forgetting: { intervalTurns: number; threshold: number; strengthFloor: number; dormantDays: number };
     caps: { short: number; long: number };
     search: { quickTokens: number; thoroughTokens: number; refineRounds: number };
@@ -147,7 +147,6 @@ export interface Config {
   evolution: {
     policy: "teacher" | "mlp" | "rules" | "off";
     attemptsPerPass: number;
-    sharedStrategy: "auto" | "propose" | "off";
     teacher: boolean;
     hyper: { alpha: number; beta: number; gamma: number; delta: number; eta: number; K: number; N: number; lambda: [number, number, number] };
   };
@@ -158,7 +157,6 @@ export interface Config {
     countsTowardBudget: boolean;
     rules: "auto-mechanical" | "auto" | "review";
     settleMinutes: number;
-    sharedAgainst: "HEAD" | "worktree";
   };
   paths: {
     deliver: boolean;
@@ -183,9 +181,8 @@ export interface Config {
     peerReuse: boolean;
     maxUpdateBytes: number;
     maxSnapshotBytes: number;
-    gitLfs: "auto" | "off" | "on";
   };
-  shared: { review: boolean; ignoreActors: string[]; compactOn: "any" | "default-branch" | "manual"; defaultBranch: string | null; counterFlushThreshold: number };
+  project: { ignoreActors: string[] };
   tools: { names: Record<string, string>; remember: boolean; forget: boolean };
   forget: { queryMargin: number };
   /** Daily token caps (§9.5). 0 means no limit. */
@@ -280,7 +277,7 @@ export const DEFAULT_CONFIG: Config = {
       learn: { refitEvery: 200, belowSample: 0.05, maxStep: 0.05 },
     },
     proactive: { maxCards: 5, maxTokens: 1200, gate: 0.6, candidates: 8 },
-    routing: { shared: 0.85, global: 0.7, discard: 0.6 },
+    routing: { global: 0.7, discard: 0.6 },
     forgetting: { intervalTurns: 400, threshold: 0.1, strengthFloor: 0.05, dormantDays: 30 },
     caps: { short: 2000, long: 5000 },
     search: { quickTokens: 1500, thoroughTokens: 3000, refineRounds: 2 },
@@ -300,12 +297,11 @@ export const DEFAULT_CONFIG: Config = {
   evolution: {
     policy: "teacher",
     attemptsPerPass: 8,
-    sharedStrategy: "auto",
     teacher: true,
     hyper: { alpha: 1.0, beta: 0.1, gamma: 1.0, delta: 0.5, eta: 0.1, K: 16, N: 8, lambda: [1 / 1000, 1.0, 0.1] },
   },
   urgency: { gate: "auto", escalateAfter: 2, maxUnshownChecks: 10 },
-  reverify: { enabled: true, maxPerDay: null, countsTowardBudget: false, rules: "auto-mechanical", settleMinutes: 10, sharedAgainst: "HEAD" },
+  reverify: { enabled: true, maxPerDay: null, countsTowardBudget: false, rules: "auto-mechanical", settleMinutes: 10 },
   paths: { deliver: true, perResultTokens: 600, perTurnTokens: 1500, absentToDeletedDays: 14, moveSimilarity: 0.8, dirMoveShare: 0.6 },
   instructions: {
     deleteAfterIngest: true,
@@ -322,9 +318,8 @@ export const DEFAULT_CONFIG: Config = {
     peerReuse: false,
     maxUpdateBytes: 5_000_000,
     maxSnapshotBytes: 50_000_000,
-    gitLfs: "auto",
   },
-  shared: { review: false, ignoreActors: [], compactOn: "any", defaultBranch: null, counterFlushThreshold: 50 },
+  project: { ignoreActors: [] },
   tools: {
     names: { search: "search", recall: "recall", inspect: "inspect", remember: "remember", forget: "forget", intent: "intent" },
     remember: true,
@@ -360,7 +355,7 @@ function num(v: unknown): v is number {
 }
 
 /**
- * Apply `<repo>/.pi/realctx2/config.json`. The file arrives with the repo, so only an allow-list
+ * Apply a project override migrated from `<repo>/.pi/realctx2/config.json`. The file arrives with the repo, so only an allow-list
  * of non-sensitive keys is honoured (§9.4): provider URLs, keys and models never are.
  */
 export function applyProjectOverrides(base: Config, project: unknown): { config: Config; report: ProjectOverrideReport } {
@@ -460,28 +455,8 @@ function applyOne(cfg: Config, key: string, v: unknown): boolean {
     return false;
   }
   if (key.startsWith("context.") || key.startsWith("memory.")) return (num(v) || typeof v === "boolean" || typeof v === "string") && setPath(cfg, path, v);
-  if (key === "shared.review") {
-    if (v !== true) return false;
-    cfg.shared.review = true;
-    return true;
-  }
-  if (key === "evolution.sharedStrategy") {
-    if (v !== "propose" && v !== "off") return false;
-    cfg.evolution.sharedStrategy = v;
-    return true;
-  }
   if (key.startsWith("paths.")) return (num(v) || typeof v === "boolean") && setPath(cfg, path, v);
   if (key === "instructions.alwaysOnTokens") return num(v) && setPath(cfg, path, v);
-  if (key === "shared.compactOn") {
-    if (v !== "any" && v !== "default-branch" && v !== "manual") return false;
-    cfg.shared.compactOn = v;
-    return true;
-  }
-  if (key === "shared.defaultBranch") {
-    if (typeof v !== "string" && v !== null) return false;
-    cfg.shared.defaultBranch = v;
-    return true;
-  }
   if (key === "urgency.gate") {
     if (v !== "auto" && v !== "off") return false;
     cfg.urgency.gate = v;
@@ -502,7 +477,27 @@ export function agentDir(): string {
 }
 
 function realctx2Home(): string {
-  return process.env.REALCTX2_HOME || join(agentDir(), "realctx2");
+  if (process.env.REALCTX2_HOME) return process.env.REALCTX2_HOME;
+  if (process.env.PI_CODING_AGENT_DIR) return join(agentDir(), "realctx2");
+  const home = join(homedir(), ".pi", "agents", "realctx2");
+  relocateHome(join(agentDir(), "realctx2"), home);
+  return home;
+}
+
+/** Move the old local home once. A hook may already have created a run directory.
+ * Move whole stores, never overlay two stores or follow links. */
+export function relocateHome(old: string, home: string): void {
+  if (!existsSync(old) || !lstatSync(old).isDirectory()) return;
+  const move = (from: string, to: string) => {
+    if (!existsSync(to)) {
+      try { renameSync(from, to); } catch (e) { if (existsSync(from)) throw e; }
+      return;
+    }
+    if (!lstatSync(to).isDirectory() || !lstatSync(from).isDirectory() || existsSync(join(from, "store.json"))) return;
+    for (const name of readdirSync(from)) move(join(from, name), join(to, name));
+  };
+  mkdirSync(join(home, ".."), { recursive: true });
+  move(old, home);
 }
 
 export function claudeDir(): string {
@@ -577,7 +572,7 @@ export class Layout {
     return join(this.home, "agy");
   }
   /** `<repo>/.pi/realctx2` */
-  static sharedDir(repoRoot: string, configDirName = ".pi"): string {
+  static legacyDir(repoRoot: string, configDirName = ".pi"): string {
     return join(repoRoot, configDirName, "realctx2");
   }
 }
@@ -681,12 +676,16 @@ export function saveConfig(layout: Layout, next: Config): Record<string, unknown
   return diff;
 }
 
-export function loadConfig(layout: Layout, sharedDir?: string | null, trusted = false): LoadedConfig {
+export function loadConfig(layout: Layout, projectDir?: string | null, trusted = false): LoadedConfig {
   const globalRaw = readJson<unknown>(layout.configFile, null);
   let config = deepMerge(structuredClone(DEFAULT_CONFIG), globalRaw ?? {});
+  // Honor the pre-migration actor filter without exposing obsolete sharing controls.
+  if (isObject(globalRaw) && isObject(globalRaw.shared) && !(isObject(globalRaw.project) && Array.isArray(globalRaw.project.ignoreActors)) && Array.isArray(globalRaw.shared.ignoreActors)) {
+    config.project.ignoreActors = globalRaw.shared.ignoreActors.filter((x): x is string => typeof x === "string");
+  }
   let overrides: ProjectOverrideReport = { applied: [], ignored: [] };
-  if (sharedDir && trusted) {
-    const projectRaw = readJson<unknown>(join(sharedDir, "config.json"), null);
+  if (projectDir && trusted) {
+    const projectRaw = readJson<unknown>(join(projectDir, "config.json"), null);
     if (projectRaw) ({ config, report: overrides } = applyProjectOverrides(config, projectRaw));
   }
   return { config, overrides, globalFileFound: globalRaw !== null };

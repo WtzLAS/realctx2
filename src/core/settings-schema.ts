@@ -1606,7 +1606,7 @@ export const SETTINGS_CATEGORIES: SettingCategory[] = [
               kind: "integer",
               path: "janus.lateWaitMs",
               label: "Proactive card wait window",
-              description: "The most an `intent` open/shift call waits for proactive memory cards; cards that miss it arrive at the next commit point.",
+              description: "How long to wait for proactive memory cards when an intent becomes active. Late cards arrive at the next commit point.",
               unit: "ms",
               min: 0,
               max: 120_000,
@@ -1615,8 +1615,8 @@ export const SETTINGS_CATEGORIES: SettingCategory[] = [
             {
               kind: "integer",
               path: "janus.maxDepth",
-              label: "Max intent nesting depth",
-              description: "Maximum depth of nested intents allowed on the intent stack when the model calls `intent` with action `open`.",
+              label: "Max open intents",
+              description: "Maximum number of open intents on the stack, including queued to-dos.",
               min: 1,
               max: 20,
               step: 1,
@@ -1876,15 +1876,6 @@ export const SETTINGS_CATEGORIES: SettingCategory[] = [
           items: [
             {
               kind: "number",
-              path: "memory.routing.shared",
-              label: "Shared scope threshold",
-              description: "Minimum decision confidence required to route a memory to the git-synced Project Shared scope (default 0.85; aux emulation uses 0.95). Project configs may only tighten this.",
-              min: 0.1,
-              max: 1,
-              step: 0.05,
-            },
-            {
-              kind: "number",
               path: "memory.routing.global",
               label: "Global scope threshold",
               description: "Minimum decision confidence required to route a cross-project memory to the Global scope (default 0.70). Project configs may only tighten this.",
@@ -2014,17 +2005,6 @@ export const SETTINGS_CATEGORIES: SettingCategory[] = [
               min: 0,
               max: 64,
               step: 1,
-            },
-            {
-              kind: "enum",
-              path: "evolution.sharedStrategy",
-              label: "Shared scope strategy",
-              description: "How evolution edits apply to the git-synced Project Shared scope.",
-              options: [
-                { value: "auto", label: "auto", description: "Commit vetted shared evolution edits (at most once per day)" },
-                { value: "propose", label: "propose", description: "Propose shared evolution edits to the review queue instead of committing" },
-                { value: "off", label: "off", description: "Do not run evolution operators on the shared scope" },
-              ],
             },
             {
               kind: "boolean",
@@ -2171,16 +2151,6 @@ export const SETTINGS_CATEGORIES: SettingCategory[] = [
               max: 120,
               step: 2,
             },
-            {
-              kind: "enum",
-              path: "reverify.sharedAgainst",
-              label: "Shared memory reference",
-              description: "Which version of the repository shared memories are verified against.",
-              options: [
-                { value: "HEAD", label: "HEAD", description: "Verify shared memories only against committed HEAD (wait if working copy differs)" },
-                { value: "worktree", label: "worktree", description: "Verify shared memories directly against current working-tree files" },
-              ],
-            },
           ],
         },
         {
@@ -2301,13 +2271,13 @@ export const SETTINGS_CATEGORIES: SettingCategory[] = [
   {
     id: "storage",
     title: "Index & Storage",
-    aliases: ["index", "shared", "loro", "vectors"],
-    description: "Configure late-interaction vector indexing, quantization & eviction caps, Loro CRDT compaction, and git-synced shared store settings.",
-    summary: (cfg) => `idx: ${formatBytes(cfg.index.maxBytes)} · flush: ${cfg.storage.flushMinutes}m · shared review: ${cfg.shared.review ? "on" : "off"}`,
+    aliases: ["index", "project", "loro", "vectors"],
+    description: "Configure late-interaction vector indexing, quantization & eviction caps, Loro CRDT compaction, and local project memory.",
+    summary: (cfg) => `idx: ${formatBytes(cfg.index.maxBytes)} · flush: ${cfg.storage.flushMinutes}m`,
     build: () => ({
       id: "storage",
       title: "Index & Storage",
-      subtitle: "Late-interaction vector index, Loro CRDT storage, and git-synced shared repository store",
+      subtitle: "Late-interaction vector index, Loro CRDT storage, and local project memory",
       sections: [
         {
           id: "late-index",
@@ -2491,64 +2461,10 @@ export const SETTINGS_CATEGORIES: SettingCategory[] = [
               step: 10_000_000,
             },
             {
-              kind: "enum",
-              path: "storage.gitLfs",
-              label: "Git LFS mode",
-              description: "Controls whether `.pi/realctx2/` shared store binaries track via Git LFS.",
-              options: [
-                { value: "auto", label: "auto", description: "Use Git LFS automatically if configured in .gitattributes" },
-                { value: "on", label: "on", description: "Require Git LFS tracking for shared store files" },
-                { value: "off", label: "off", description: "Never use Git LFS for shared store files" },
-              ],
-            },
-          ],
-        },
-        {
-          id: "shared-store",
-          title: "Shared Repository Store (.pi/realctx2/)",
-          items: [
-            {
-              kind: "boolean",
-              path: "shared.review",
-              label: "Require review for shared writes",
-              description: "Hold shared memory writes in the review queue instead of flushing directly to `.pi/realctx2/`. Project configs may force this true.",
-            },
-            {
-              kind: "enum",
-              path: "shared.compactOn",
-              label: "Shared compaction branch policy",
-              description: "Which git branches are permitted to compact the shared Loro store.",
-              options: [
-                { value: "any", label: "any", description: "Compact on any branch (off-default compacts back to default-branch snapshot)" },
-                { value: "default-branch", label: "default-branch", description: "Only compact when checked out on the repository's default branch" },
-                { value: "manual", label: "manual", description: "Only compact when `/realctx2 compact shared` is run manually" },
-              ],
-            },
-            {
-              kind: "optional-string",
-              path: "shared.defaultBranch",
-              label: "Default git branch override",
-              description: "Explicit default branch name (e.g. main) for shared compaction and branch-aware path tracking. Leave blank to auto-detect from git.",
-              placeholder: "main",
-              nullLabel: "auto-detect (null)",
-              get: (c) => c.shared.defaultBranch ?? undefined,
-              set: (c, v) => setConfigPath(c, "shared.defaultBranch", v === undefined || v === "" ? null : String(v)),
-              defaultValue: null,
-            },
-            {
-              kind: "integer",
-              path: "shared.counterFlushThreshold",
-              label: "Buffered counter flush threshold",
-              description: "Number of buffered shared usage counter updates accumulated before flushing a shared update file (avoids dirtying git for read-only sessions).",
-              min: 1,
-              max: 1000,
-              step: 10,
-            },
-            {
               kind: "string-list",
-              path: "shared.ignoreActors",
-              label: "Ignored shared actors",
-              description: "Actor IDs whose shared-store memories are ignored during retrieval and review.",
+              path: "project.ignoreActors",
+              label: "Ignored project actors",
+              description: "Actor IDs whose project memories are ignored during retrieval and review.",
               itemPlaceholder: "actor-id",
             },
           ],

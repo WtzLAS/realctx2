@@ -515,12 +515,4 @@ export class EvolutionLog {
     if (rest.length !== all.length) writeFileAtomic(f, rest.map((p) => JSON.stringify(p)).join("\n") + (rest.length ? "\n" : ""));
     return all.length - rest.length;
   }
-  lastSharedPass(): string | null {
-    const f = this.file("shared-pass.json");
-    return f ? readJson<{ at?: string }>(f, {}).at ?? null : null;
-  }
-  markSharedPass(at: string): void {
-    const f = this.file("shared-pass.json");
-    if (f) writeJson(f, { at });
-  }
 }

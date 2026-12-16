@@ -151,6 +151,129 @@ describe("main-model intent tool (§5.2)", () => {
     expect(s.engine.state.stack).toEqual([]);
   });
 
+  it("rejects cancelled opens and stale updates, including a rename racing close", async () => {
+    const s = new Session({ cfg: cfg() });
+    await s.start();
+    const input = { action: "open" as const, intents: ["Inspect", "Publish"].map((label) => ({ label, done: label })) };
+    const c = new AbortController();
+    const pending = s.engine.applyIntentAction(input, { signal: c.signal });
+    c.abort();
+    expect((await pending).ok).toBe(false);
+    expect((await s.engine.applyIntentAction(input, { signal: c.signal })).ok).toBe(false);
+    expect(s.engine.state.intents.size).toBe(0);
+    await s.intent(input);
+    const [rename, close] = await Promise.all([
+      s.engine.applyIntentAction({ action: "update", label: "Investigate" }),
+      s.engine.applyIntentAction({ action: "close" }),
+    ]);
+    expect(close.ok).toBe(true);
+    expect(rename.ok).toBe(false);
+    expect([...s.engine.state.intents.values()].filter((i) => i.status === "open").map((i) => i.label)).toEqual(["Publish"]);
+  });
+
+  it("recovers a torn advancement and reanchors compacted purposes but not waiting siblings", async () => {
+    const s = new Session({ cfg: cfg() });
+    await s.start();
+    await s.intent({ action: "open", intents: ["Build", "Verify", "Ship"].map((label) => ({ label, done: label })) });
+    const prev = s.h.raw.at(-1)!;
+    s.h.raw = [{ ...prev, id: "summary-id", kind: "summary" }];
+    await s.engine.rebuild();
+    expect(s.engine.state.stack.map((i) => i.guidanceEntryId)).toEqual(["", "", "summary-id"]);
+    await s.intent({ action: "close" });
+    const at = s.h.records.findIndex((r) => r.type === "realctx2.intent" && r.intent.label === "Build" && r.intent.status === "success");
+    expect(at).toBeGreaterThan(0);
+    s.h.records.splice(at + 1);
+    await s.engine.rebuild();
+    expect(s.engine.state.innermost()?.label).toBe("Verify");
+    await s.intent({ action: "close" });
+    expect(s.engine.state.innermost()?.label).toBe("Ship");
+  });
+
+  it("opens sibling to-dos together, then advances in work order with separate spans across replay", async () => {
+    const s = new Session({ cfg: cfg({ driftCooldownRounds: 0 }) });
+    await s.start();
+    await s.user("Fix the login bug");
+    await s.intent({ action: "open", label: "Fix login", done: "login works" });
+    const parent = s.engine.state.innermost()!;
+    const opened = await s.intent({ action: "open", intents: [
+      { label: " Reproduce the race. ", done: "red test" },
+      { label: "Serialize refreshes", reason: "two requests overlap", done: "green test", give_up: "API is unavailable" },
+      { label: "Document the fix", done: "release notes updated" },
+    ] });
+    expect(opened.isError).toBe(false);
+    expect(opened.batch.records.filter((r) => r.type === "realctx2.intent")).toHaveLength(3);
+    const [, last, second, first] = s.engine.state.stack;
+    expect(first).toMatchObject({ label: "Reproduce the race", parentId: parent.id });
+    expect(second).toMatchObject({ label: "Serialize refreshes", parentId: parent.id, queued: true, guidanceEntryId: "" });
+    expect(last).toMatchObject({ label: "Document the fix", parentId: parent.id, queued: true, guidanceEntryId: "" });
+    expect(opened.details).toMatchObject({ opened: { id: first.id }, queued: [{ id: second.id }, { id: last.id }] });
+    expect(opened.text).toContain('Stack: "Fix login" > "Reproduce the race"\nQueued (next first):\n  1. "Serialize refreshes"');
+    expect(s.engine.state.regions(s.engine.entries).map((r) => r.intent?.id)).toEqual([undefined, parent.id, first.id]);
+    expect(s.engine.reinjection()).toContain('2. "Document the fix"');
+    expect((await s.intent({ action: "update", label: second.label })).isError).toBe(true);
+    await s.intent({ action: "update", done: "race reproduced" });
+    await s.engine.rebuild();
+    expect(s.engine.state.stack.map((i) => i.id)).toEqual([parent.id, last.id, second.id, first.id]);
+
+    const leaf = s.h.raw.at(-1)!.id;
+    const advanced = await s.intent({ action: "close" }, "activate second");
+    expect(advanced.text).toContain('Next: "Serialize refreshes" (inside: Fix login).\nWhy: two requests overlap\nDone when: green test\nGive up when: API is unavailable');
+    expect(s.engine.state.intents.get(first.id)).toMatchObject({ status: "success", closedEntryId: leaf });
+    expect(s.engine.state.innermost()).toMatchObject({ id: second.id, guidanceEntryId: s.h.raw.find((r) => r.text === "activate second")!.id });
+    expect(s.engine.state.innermost()!.openedRound).toBeGreaterThan(first.openedRound);
+    expect(s.engine.state.telos(s.engine.state.innermost())).toEqual(["Fix login"]);
+    await s.engine.rebuild();
+    await s.intent({ action: "close", outcome: "failure" });
+    expect(s.engine.state.innermost()!.id).toBe(last.id);
+    expect((await s.intent({ action: "close" })).text).toContain('Back to "Fix login"');
+    expect(s.engine.state.stack).toEqual([parent]);
+  });
+
+  it("preserves pending siblings across nested lists and shifts, and counts them in bulk closes", async () => {
+    const s = new Session({ cfg: cfg({ driftCooldownRounds: 0 }) });
+    await s.start();
+    const list = (...labels: string[]) => s.intent({ action: "open", intents: labels.map((label) => ({ label, done: label + " done" })) });
+    await list("Build", "Verify", "Publish");
+    const build = s.engine.state.innermost()!;
+    await list("Inspect", "Implement");
+    await s.intent({ action: "shift", label: "Diagnose", done: "cause found" });
+    expect(s.engine.state.innermost()!.parentId).toBe(build.id);
+    expect((await s.intent({ action: "close" })).text).toContain('Next: "Implement" (inside: Build)');
+    await s.intent({ action: "close" });
+    expect(s.engine.state.innermost()!.id).toBe(build.id);
+    const skip = await s.intent({ action: "close", count: 2, outcome: "abandoned" });
+    expect(skip.details).toMatchObject({ closed: [{ label: "Build" }, { label: "Verify" }], opened: { label: "Publish" } });
+    await list("Proofread", "Sign off");
+    const closed = await s.intent({ action: "close", all: true, outcome: "abandoned" });
+    expect(closed.details).toMatchObject({ closed: [{ label: "Proofread" }, { label: "Sign off" }, { label: "Publish" }], queued: [] });
+    await s.engine.rebuild();
+    expect(s.engine.state.stack).toEqual([]);
+    expect([...s.engine.state.intents.values()].every((i) => i.status !== "open")).toBe(true);
+  });
+
+  it("rejects malformed, duplicate and over-depth batches without partially opening or closing anything", async () => {
+    const s = new Session({ cfg: cfg({ maxDepth: 3, driftCooldownRounds: 0 }) });
+    await s.start();
+    const root = { label: "Project", done: "shipped" };
+    const item = { label: "Investigate", done: "cause found" };
+    await s.intent({ action: "open", ...root });
+    const before = s.engine.state.stack;
+    for (const args of [
+      { intents: [] }, { intents: item }, { intents: [item, null] }, { intents: [item, { label: "Empty" }] },
+      { intents: [item, { label: "...", done: "x" }] }, { intents: [item, { label: "Bad", done: " " }] },
+      { intents: [item, { label: "Fix", done: "fixed", reason: 1 }] }, { intents: [item, { label: "Fix", done: "fixed", unexpected: true }] },
+      { intents: [item, { ...item, label: "investigate." }] }, { intents: [item, root] },
+      { intents: [item], ...root }, { action: "close", intents: [item] }, { action: "shift", intents: [item] },
+      { intents: [item, { label: "Fix", done: "fixed" }, { label: "Verify", done: "verified" }] },
+    ]) {
+      const result = await s.intent({ action: "open", ...args });
+      expect(result.isError).toBe(true);
+      expect(result.batch.records.some((r) => r.type === "realctx2.intent")).toBe(false);
+      expect(s.engine.state.stack).toEqual(before);
+      expect(s.engine.state.intents.size).toBe(1);
+    }
+  });
+
   it("enforces duplicate guard, maxDepth, and atomic validation without mutating stack on error", async () => {
     const s = new Session({ cfg: cfg({ maxDepth: 2, driftCooldownRounds: 0 }) });
     await s.start();
@@ -216,6 +339,19 @@ describe("periodic intent markers (§5.2)", () => {
 });
 
 describe("advisory Janus decision rules, debounce, prefire, and cooldown (§5.2)", () => {
+  it("checks only active purposes and advises close, not shift, for a queued successor", async () => {
+    const s = new Session({ cfg: cfg({ driftCooldownRounds: 0 }) });
+    await s.start();
+    await s.intent({ action: "open", intents: [{ label: "Reproduce", done: "test fails" }, { label: "Fix", done: "test passes" }] });
+    const [waiting, current] = s.engine.state.stack;
+    const run = script(s.decision, [closeAll("success", { successor: 0.95 })]);
+    const entries = await s.h.listEntries();
+    const plan = await s.engine.janus.decide({ state: s.engine.state, entries, units: toUnits(entries), mode: "full", round: s.engine.round });
+    expect(run.evidence[0].intent_stack).not.toContain(waiting.id);
+    expect(Object.keys(plan.closeProb)).toEqual([current.id]);
+    expect(s.engine.janus.advisory(plan, s.engine.state.stack)).toMatchObject({ kind: "close", summary: expect.stringContaining("count: 1") });
+  });
+
   it("evaluates closure and focus rules (including uncalibrated τ_close=0.9, min-round guard, redirect, and fail-safe)", async () => {
     const s = new Session({ cfg: cfg({ driftCooldownRounds: 0 }) });
     await s.start();

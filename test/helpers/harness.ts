@@ -79,6 +79,7 @@ export class FakeHarness implements HarnessAdapter {
       return {
         id: r.id,
         kind: r.kind,
+        fixed: r.kind === "summary" || r.kind === "other" ? true : undefined,
         role: r.kind === "assistant" ? "assistant" : r.kind === "toolResult" ? "tool" : "user",
         text,
         rawText: r.text,

@@ -16,6 +16,9 @@ export function mergeInjected(entries: EntryView[], messages: InjectedMessage[],
   const groups = new Map<number, EntryView[]>();
   for (const m of messages) {
     const at = m.after === "" ? -1 : (index.get(m.after) ?? entries.length);
+    // The previous hook may itself be an injected message. Keep the whole
+    // chain at its original boundary, even when a summary follows it.
+    index.set(m.id, at);
     const group = groups.get(at) ?? [];
     group.push(makeEntry({ id: m.id, kind: "custom_message", role: "user", rawText: m.content, timestamp: m.timestamp, customType: m.customType, details: m.details }));
     groups.set(at, group);

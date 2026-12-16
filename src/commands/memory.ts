@@ -18,7 +18,7 @@ import { inspectMemory, runInspect } from "../tools/inspect.ts";
 import { describeCandidates, describeForget, remember, resolveTarget } from "../tools/memwrite.ts";
 import { flagValue, freeText, type Parsed, table } from "./args.ts";
 
-const SCOPES: ScopeName[] = ["global", "personal", "shared"];
+const SCOPES: ScopeName[] = ["global", "project"];
 const SEVERITIES: Severity[] = ["must", "should", "may", "info"];
 const ACTIONS: TriggerAction[] = ["read", "edit", "command", "commit", "test"];
 
@@ -50,15 +50,18 @@ async function target(host: Host, io: CommandIO, raw: string, opts: { includeRet
 export async function search(host: Host, io: CommandIO, p: Parsed): Promise<void> {
   const mem = need(host, io);
   if (!mem) return;
-  const query = freeText(p.rest, ["history", "project"]);
-  if (!query) return io.print("Usage: /realctx2 search <query> [--history] [--project]");
-  const hits = await mem.retriever.retrieve(query, { limit: 12, history: p.flags.has("history"), count: false });
+  const projectRoot = flagValue(p, "project-root");
+  mem.projects.refresh();
+  if (p.flags.has("project-root") && (!projectRoot || !mem.projects.at(projectRoot))) return io.print("Specify a known --project-root (see status).");
+  const query = freeText(p.rest.replace(/--project-root(=|\s+)("[^"]*"|'[^']*'|\S+)/g, " "), ["history", "project"]);
+  if (!query) return io.print("Usage: /realctx2 search <query> [--history] [--project] [--project-root <dir>]");
+  const hits = await mem.retriever.retrieve(query, { across: true, projectRoot, limit: 12, history: p.flags.has("history"), count: false });
   const sessions = p.flags.has("project") ? [...mem.sessions().map((s) => s.id), host.sessionId] : [host.sessionId];
   const turns = await mem.retriever.searchTurns(query, { sessions, limit: 8 });
   const lines: string[] = [];
   if (hits.length) {
     lines.push(`Memories (search mode: ${mem.sim.searchMode()}):`);
-    lines.push(table([["  score", "id", "scope", "layer", "kind", "urgency", "title"], ...hits.map((h) => [`  ${h.score.toFixed(3)}`, `m:${h.ref.node.id}`, scopeLabel(h.ref.scope), h.ref.node.layer, h.ref.node.kind, h.ref.node.urgency, `${h.ref.node.title}${h.seed ? "" : " (via a neighbor)"}`])]));
+    lines.push(table([["  score", "id", "scope", "layer", "kind", "urgency", "title"], ...hits.map((h) => [`  ${h.score.toFixed(3)}`, `m:${h.ref.node.id}`, h.ref.projectRoot ?? scopeLabel(h.ref.scope), h.ref.node.layer, h.ref.node.kind, h.ref.node.urgency, `${h.ref.node.title}${h.seed ? "" : " (via a neighbor)"}`])]));
   } else lines.push("Memories: no match.");
   if (turns.length) {
     lines.push("Turns:");
@@ -71,22 +74,31 @@ export async function inspect(host: Host, io: CommandIO, p: Parsed): Promise<voi
   const id = p.positional[0];
   if (!id) return io.print("Usage: /realctx2 inspect <id>");
   // the user's own look: not a delivery, no counters
-  const res = await runInspect(host.env, { id, include: ["evidence", "neighbors", "history", "sources", "anchors", "stats", "span", "knowledge", "attribution"] }, { aux: true });
+  const projectRoot = flagValue(p, "project-root");
+  if (p.flags.has("project-root") && !projectRoot) return io.print("Specify a --project-root.");
+  const res = await runInspect(host.env, { id, project_root: projectRoot, include: ["evidence", "neighbors", "history", "sources", "anchors", "stats", "span", "knowledge", "attribution"] }, { aux: true });
   const parsed = parseIdLoose(id);
-  const ref = parsed?.type === "m" ? host.memory?.graph.get(parsed.id) : null;
+  const ref = parsed?.type === "m" ? host.memory?.projects.find(parsed.id, projectRoot)?.ref : null;
   io.print(ref ? `${res.text}\n\n${ref.node.text}` : res.text);
 }
 
 export async function rememberCmd(host: Host, io: CommandIO, p: Parsed): Promise<void> {
   const mem = need(host, io);
   if (!mem) return;
-  const text = freeText(p.rest.replace(/--(scope|kind|severity|urgency|path|command)(=|\s+)("[^"]*"|'[^']*'|\S+)/g, " "), []);
-  if (!text) return io.print("Usage: /realctx2 remember <text> [--scope global|personal|shared] [--kind rule|fact|…] [--severity must|should|may|info] [--urgency …] [--path <path>] [--command <pattern>]");
+  const text = freeText(p.rest.replace(/--(project-root|merge-from|scope|kind|severity|urgency|path|command)(=|\s+)("[^"]*"|'[^']*'|\S+)/g, " "), []);
+  if (!text) return io.print("Usage: /realctx2 remember <text> [--scope global|project] [--project-root <dir>] [--merge-from <id,id,…>] [--kind rule|fact|…] [--severity must|should|may|info] [--urgency …] [--path <path>] [--command <pattern>]");
   const scope = flagValue(p, "scope");
   const urgency = flagValue(p, "urgency");
   const severity = flagValue(p, "severity");
   const kind = flagValue(p, "kind");
+  const projectRoot = flagValue(p, "project-root");
+  const mergeFrom = flagValue(p, "merge-from")?.split(",").map((s) => s.trim());
+  if (p.flags.has("scope") && !SCOPES.includes(scope as ScopeName)) return io.print("Use --scope global or --scope project.");
+  if (p.flags.has("project-root") && !projectRoot) return io.print("Specify a --project-root.");
+  if (p.flags.has("merge-from") && (!mergeFrom || mergeFrom.length > 12 || mergeFrom.some((id) => !id))) return io.print("Use --merge-from with 1–12 comma-separated memory IDs.");
   const out = await remember(host.env, {
+    projectRoot,
+    mergeFrom,
     text,
     by: "user",
     scope: SCOPES.includes(scope as ScopeName) ? (scope as ScopeName) : undefined,
@@ -96,7 +108,7 @@ export async function rememberCmd(host: Host, io: CommandIO, p: Parsed): Promise
     paths: flagValue(p, "path") ? [flagValue(p, "path")!] : undefined,
     commands: flagValue(p, "command") ? [flagValue(p, "command")!] : undefined,
   });
-  flushNow(mem, out.result.scope);
+  flushNow(mem.projects.at(out.result.projectRoot) ?? mem, out.result.scope);
   io.print(out.text);
 }
 
@@ -108,7 +120,6 @@ export async function forgetCmd(host: Host, io: CommandIO, p: Parsed): Promise<v
   const raw = freeText(p.rest.replace(/--reason(=|\s+)("[^"]*"|'[^']*'|\S+)/g, " "), ["purge"]);
   const ref = await target(host, io, raw);
   if (!ref) return;
-  if (purge && ref.scope === "shared") io.print("Note: purging shared memory writes a snapshot that teammates' unsent updates cannot attach to (they are recovered at their next load), and git history keeps the old text.");
   // acts at once, without confirmation, and prints what it removed (§6.5.6)
   const out = mem.lifecycle.forget(ref, reason, { purge, byAgent: false });
   // a purge reaches the files at the session-end flush, so it can be undone until then (§7.10)
@@ -339,7 +350,7 @@ export function planMemoryFields(mem: MemoryRuntime, ref: ScopedNode, form: Memo
 /** The report line of an applied edit. */
 export function describeEdit(plan: EditPlan): string {
   const { ref, changes, bad } = plan;
-  return `Updated ${mid(ref.node)}: ${changes.join(", ")}.${ref.scope === "shared" ? " Teammates get the change with the next commit of the shared store." : ""}${bad.length ? `\nIgnored paths that do not resolve: ${bad.join(", ")}` : ""}`;
+  return `Updated ${mid(ref.node)}: ${changes.join(", ")}.${bad.length ? `\nIgnored paths that do not resolve: ${bad.join(", ")}` : ""}`;
 }
 
 export async function rules(host: Host, io: CommandIO, p: Parsed): Promise<void> {
@@ -466,7 +477,6 @@ export async function ingest(host: Host, io: CommandIO, p: Parsed): Promise<void
   if (res.deleted.length) lines.push(`Deleted ${res.deleted.length} file(s): ${res.deleted.join(", ")}${res.backupDir ? `\nBacked up first, as git history does not hold them as they were (untracked or uncommitted changes): ${res.backedUp.join(", ")} → ${res.backupDir}` : ""}`);
   if (res.changedMeanwhile.length) lines.push(`Kept ${res.changedMeanwhile.join(", ")}: changed while being ingested. Run /realctx2 ingest again to pick up the changes.`);
   if (res.plan.kept.length) lines.push(`Kept (not fully covered, imported, or generated): ${res.plan.kept.map((f) => f.display).join(", ")}`);
-  if (res.stored.some((s) => s.scope === "shared")) lines.push("Commit the shared store together with the deletions, so teammates get the rules from memory.");
   host.projectRules();
   (host.adapter as { onIngest?: () => void }).onIngest?.();
   io.print(lines.join("\n"));

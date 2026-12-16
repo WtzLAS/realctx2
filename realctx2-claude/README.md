@@ -1,8 +1,8 @@
 # realctx2 for Claude Code
 
 realctx2 is a context and memory manager for coding agents. This plugin connects it to Claude
-Code: it tracks what Claude is working on, keeps long-term memory in three scopes (global,
-project-personal, project-shared), delivers path-anchored rules when Claude touches a file, and
+Code: it tracks what Claude is working on, keeps long-term memory in two local scopes (global and
+project), delivers path-anchored rules when Claude touches a file, and
 re-injects its consolidated state after Claude Code compacts. It shares its stores with the pi
 extension of the same name, so both harnesses on one machine see the same memory.
 

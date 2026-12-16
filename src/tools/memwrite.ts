@@ -9,13 +9,15 @@ import type { Candidate, WriteResult } from "../memory/write.ts";
 import { parseId } from "../util/ids.ts";
 import { fail, ok, oneOf, str, strList, type ToolEnv } from "./env.ts";
 
-const SCOPES: ScopeName[] = ["global", "personal", "shared"];
+const SCOPES: ScopeName[] = ["global", "project"];
 const SEVERITIES: Severity[] = ["must", "should", "may", "info"];
 
 export interface RememberInput {
   text: string;
   kind?: Kind;
   scope?: ScopeName;
+  projectRoot?: string;
+  mergeFrom?: string[];
   paths?: string[];
   commands?: string[];
   severity?: Severity;
@@ -30,9 +32,9 @@ function describeWrite(mem: MemoryRuntime, r: WriteResult): string {
   if (r.status === "failed" || !r.id) return `Could not store the memory: ${r.reason ?? "unknown error"}.`;
   const ref = mem.graph.get(r.id);
   const n = ref?.node;
-  const where = [scopeLabel(r.scope ?? ref?.scope ?? "personal"), n ? (n.layer === "long" ? "long-term" : "short-term") : "", n ? (n.kind === "rule" && n.severity ? `rule ${n.severity.toUpperCase()}` : n.kind) : "", n ? `urgency ${n.urgency}` : "", n?.pinned ? "pinned" : ""].filter(Boolean).join(" · ");
+  const where = [scopeLabel(r.scope ?? ref?.scope ?? "project"), n ? (n.layer === "long" ? "long-term" : "short-term") : "", n ? (n.kind === "rule" && n.severity ? `rule ${n.severity.toUpperCase()}` : n.kind) : "", n ? `urgency ${n.urgency}` : "", n?.pinned ? "pinned" : ""].filter(Boolean).join(" · ");
   const lines = [`${r.status === "merged" ? "Merged into" : "Remembered as"} [m:${r.id}] (${where}).`];
-  if (r.reroutedFrom) lines.push(`Stored in ${scopeLabel(r.scope!)} instead of ${scopeLabel(r.reroutedFrom)}${r.sensitivity === "personal" ? ": it looks personal or sensitive, and such memories never go to the shared store" : ": that store is not writable here"}.`);
+  if (r.reroutedFrom) lines.push(`Stored in ${scopeLabel(r.scope!)} instead of ${scopeLabel(r.reroutedFrom)}: that store is not writable here.`);
   if (r.redacted) lines.push("A secret-looking value was redacted before storing.");
   if (r.superseded?.length) lines.push(`It replaces ${r.superseded.map((x) => `[m:${x}]`).join(", ")}.`);
   if (r.subsumed?.length) lines.push(`It absorbed ${r.subsumed.map((x) => `[m:${x}]`).join(", ")}.`);
@@ -45,25 +47,60 @@ function describeWrite(mem: MemoryRuntime, r: WriteResult): string {
 }
 
 export async function remember(env: ToolEnv, input: RememberInput, signal?: AbortSignal): Promise<{ result: WriteResult; text: string }> {
-  const mem = env.memory!;
+  const current = env.memory!;
+  current.projects.refresh();
+  const error = (reason: string) => ({ result: { status: "failed" as const, reason }, text: reason });
+  if (input.scope === "global" && (input.projectRoot || input.mergeFrom?.length)) return error("project_root and merge_from require a project destination.");
+  let mem = current;
+  let paths = input.paths;
+  const sources: ScopedNode[] = [];
+  try {
+    if (input.scope !== "global" && (input.projectRoot || paths?.length)) {
+      const dest = current.projects.destination(paths ?? [], input.projectRoot);
+      mem = dest.memory;
+      paths = dest.paths;
+    }
+    for (const id of new Set(input.mergeFrom)) {
+      const found = current.projects.find(id);
+      if (!found || found.ref.node.status !== "active") return error(`Cannot merge missing or inactive memory: ${id}`);
+      sources.push(found.ref);
+    }
+  } catch (e) {
+    return error(e instanceof Error ? e.message : String(e));
+  }
+  const project = input.scope === "project" || mem !== current || !!input.projectRoot || sources.length > 0 || (paths?.length && mem.project.root && input.scope !== "global");
+  if (project && !mem.graph.writable("project")) return error("Target project is not writable.");
   const c: Candidate = {
     text: input.text,
     kind: input.kind,
     origin: "explicit",
-    scope: input.scope,
+    scope: project ? "project" : input.scope,
+    // Source quotes pass through the regular secret scanner. Never transfer root-local
+    // path IDs, triggers, or authority; the originals stay usable in their own roots.
+    evidence: sources.map(({ node, projectRoot, scope }) => ({
+      quote: node.text, source: { type: "memory", ref: `m:${node.id} (${projectRoot ?? (scope === "global" ? "global" : current.project.root)})` },
+    })),
+    // A synthesis is a new observation: never archive a source or interpret
+    // paths mentioned only in its quotes as triggers in the destination.
+    skipConflicts: sources.length > 0,
+    skipDedup: sources.length > 0,
+    sourceTexts: sources.map((s) => s.node.text),
+    inheritedSensitivity: sources.some((s) => s.node.sensitivity === "personal") ? "personal" : undefined,
     urgency: input.urgency,
     urgencyBy: input.urgency ? input.by : undefined,
     severity: input.severity ?? (input.kind === "rule" ? "should" : undefined),
     // pinned only when the user asked for it (§6.3.1)
     pin: input.by === "user" ? true : input.pin === true,
-    paths: input.paths?.length ? input.paths : undefined,
+    paths: paths?.length ? paths : undefined,
     commands: input.commands?.length ? input.commands : undefined,
     provenance: { sessionId: env.sessionId },
     keep: true,
   };
   const [result] = await mem.writer.write([c], { signal });
   const r = result ?? { status: "failed" as const, reason: "nothing was written" };
-  return { result: r, text: describeWrite(mem, r) };
+  if (r.scope === "project" && mem.project.root) r.projectRoot = mem.project.root;
+  const owner = mem !== current ? `Project: ${mem.project.root}\n` : "";
+  return { result: r, text: owner + describeWrite(mem, r) };
 }
 
 export async function runRemember(env: ToolEnv, raw: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolResultPayload> {
@@ -72,12 +109,17 @@ export async function runRemember(env: ToolEnv, raw: Record<string, unknown>, ct
   if (!mem) return fail("Memory is not available in this session.");
   const text = str(raw.text);
   if (!text) return fail("remember needs `text`: one fact, rule, preference or procedure, written to stand on its own.");
+  if (raw.scope !== undefined && !oneOf(raw.scope, SCOPES)) return fail("scope must be project or global.");
+  const mergeFrom = strList(raw.merge_from);
+  if (raw.merge_from !== undefined && (!Array.isArray(raw.merge_from) || !mergeFrom.length || mergeFrom.length > 12 || mergeFrom.length !== raw.merge_from.length)) return fail("merge_from needs 1–12 memory IDs.");
   const out = await remember(
     env,
     {
       text,
       kind: oneOf(raw.kind, KINDS),
       scope: oneOf(raw.scope, SCOPES),
+      projectRoot: str(raw.project_root),
+      mergeFrom,
       paths: strList(raw.paths),
       commands: strList(raw.commands),
       severity: oneOf(raw.severity, SEVERITIES),
@@ -87,7 +129,7 @@ export async function runRemember(env: ToolEnv, raw: Record<string, unknown>, ct
     },
     ctx.signal,
   );
-  const details = { status: out.result.status, id: out.result.id ? `m:${out.result.id}` : undefined, scope: out.result.scope, superseded: out.result.superseded, conflicts: out.result.conflicts, redacted: out.result.redacted };
+  const details = { status: out.result.status, id: out.result.id ? `m:${out.result.id}` : undefined, scope: out.result.scope, project_root: out.result.projectRoot, superseded: out.result.superseded, conflicts: out.result.conflicts, redacted: out.result.redacted };
   return out.result.status === "failed" ? fail(out.text, details) : ok(out.text, details);
 }
 
@@ -125,23 +167,18 @@ export function describeCandidates(t: Extract<Target, { candidates: unknown }>):
   return `${t.message}\nCandidates:\n${t.candidates.map((c) => `- ${captionLine(c.ref)} (${scopeLabel(c.ref.scope)}, match ${c.score.toFixed(2)})`).join("\n")}\nName one by its ID.`;
 }
 
-export function describeForget(out: ForgetOutcome, opts: { byUser: boolean }): string {
+export function describeForget(out: ForgetOutcome, _opts: { byUser: boolean }): string {
   const ref = out.ref;
   const name = ref ? `${mid(ref.node)} "${ref.node.title}" (${scopeLabel(ref.scope)})` : "the memory";
   switch (out.status) {
     case "retired": {
       const lines = [`Retired ${name}. It is archived and no longer retrieved; /realctx2 restore m:${ref!.node.id} brings it back.`];
-      if (ref!.scope === "shared") lines.push("Teammates get the retirement with the next flush of the shared store.");
       if (out.message) lines.push(out.message);
       return lines.join("\n");
     }
     case "purged": {
       const lines = [`Purged ${name}. It left retrieval at once; its text is removed from the store files when this session ends (until then, /realctx2 restore m:${ref!.node.id} undoes it).`];
       if (out.cascade?.length) lines.push(`Purged with it, because it was their only evidence: ${out.cascade.map((x) => `[m:${x}]`).join(", ")}.`);
-      if (ref!.scope === "shared" && opts.byUser) {
-        lines.push("Shared store: git history still holds the text. To remove it there as well, rewrite history (for example `git filter-repo --path .pi/realctx2 --invert-paths` on a fresh clone, then force-push) and ask teammates to re-clone.");
-        lines.push("Teammates with unsent updates will go through stranded-update recovery at their next load.");
-      }
       return lines.join("\n");
     }
     case "already":

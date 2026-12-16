@@ -17,7 +17,7 @@ export interface Region {
 export class SessionState {
   /** Every intent of the branch by id (latest record wins). */
   intents = new Map<string, Intent>();
-  /** Open intents, outermost first. */
+  /** Open intents, bottom to top. Queued siblings sit below the current item, next one nearest. */
   stack: Intent[] = [];
   records = new Map<string, ConsolidationRecord>();
   /** Current consolidation anchored at an entry (the latest one wins). */
@@ -28,9 +28,21 @@ export class SessionState {
   /** Order in which closed intents closed (for episodes and the post-compaction injection). */
   closedOrder: string[] = [];
 
+  /** Only set during full replay, never between records of a live transition. */
+  readonly recovered: Intent[] = [];
+
   static from(records: SessionRecord[]): SessionState {
     const s = new SessionState();
     for (const r of records) s.apply(r);
+    // A process may have persisted a closure but not its successor's activation.
+    // Only recover the first waiting child of the deepest surviving parent.
+    const parent = s.innermost()?.id ?? null;
+    const next = [...s.intents.values()].find((i) => i.status === "open" && i.queued && i.parentId === parent);
+    if (next) {
+      delete next.queued;
+      s.recovered.push(next);
+      s.restack();
+    }
     return s;
   }
 
@@ -78,8 +90,8 @@ export class SessionState {
       }
       return d;
     };
-    // only one chain can be open: follow parent links from the deepest open intent
-    const deepest = open.sort((a, b) => depth(b) - depth(a) || b.openedRound - a.openedRound)[0];
+    // Only the active chain owns transcript regions. Waiting siblings share the same parent.
+    const deepest = open.filter((i) => !i.queued).sort((a, b) => depth(b) - depth(a) || b.openedRound - a.openedRound)[0];
     const chain: Intent[] = [];
     let cur: Intent | undefined = deepest;
     const seen = new Set<string>();
@@ -88,7 +100,13 @@ export class SessionState {
       if (cur.status === "open") chain.unshift(cur);
       cur = cur.parentId ? this.intents.get(cur.parentId) : undefined;
     }
-    this.stack = chain;
+    // Intent records arrive in to-do order. Map keeps that insertion order across updates
+    // and branch replay, so reverse only the waiting siblings for last-in-first-out pops.
+    this.stack = chain.flatMap((i) => [...open.filter((q) => q.queued && q.parentId === i.parentId).reverse(), i]);
+  }
+
+  get activeStack(): Intent[] {
+    return this.stack.filter((i) => !i.queued);
   }
 
   innermost(): Intent | null {
@@ -115,7 +133,7 @@ export class SessionState {
    */
   regions(entries: EntryView[]): Region[] {
     const index = new Map(entries.map((e, i) => [e.id, i]));
-    const located = this.stack.map((intent) => ({ intent, at: intent.guidanceEntryId ? index.get(intent.guidanceEntryId) : undefined })).filter((x): x is { intent: Intent; at: number } => x.at !== undefined);
+    const located = this.activeStack.map((intent) => ({ intent, at: intent.guidanceEntryId ? index.get(intent.guidanceEntryId) : undefined })).filter((x): x is { intent: Intent; at: number } => x.at !== undefined);
     const out: Region[] = [{ level: 0, intent: null, from: 0, to: located[0]?.at ?? entries.length }];
     located.forEach((x, i) => out.push({ level: i + 1, intent: x.intent, from: x.at, to: located[i + 1]?.at ?? entries.length }));
     return out;

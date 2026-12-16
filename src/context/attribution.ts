@@ -57,7 +57,10 @@ const USE_OPTIONS = [
   { value: "already_known", description: "restated something already visible" },
 ];
 
+import type { ProjectDirectory } from "../memory/projects.ts";
+
 export class Attributor {
+  private readonly projects?: ProjectDirectory;
   private readonly cfg: Config;
   private readonly decision: DecisionClient;
   private readonly graph: MemoryGraph | null;
@@ -65,8 +68,9 @@ export class Attributor {
   private readonly accounting: SessionAccounting | null;
   private readonly log: EvolutionLog | null;
 
-  constructor(deps: { cfg: Config; decision: DecisionClient; graph?: MemoryGraph | null; delivery?: PathDelivery | null; accounting?: SessionAccounting | null; log?: EvolutionLog | null }) {
+  constructor(deps: { projects?: ProjectDirectory; cfg: Config; decision: DecisionClient; graph?: MemoryGraph | null; delivery?: PathDelivery | null; accounting?: SessionAccounting | null; log?: EvolutionLog | null }) {
     this.cfg = deps.cfg;
+    this.projects = deps.projects;
     this.decision = deps.decision;
     this.graph = deps.graph ?? null;
     this.delivery = deps.delivery ?? null;
@@ -101,6 +105,7 @@ export class Attributor {
   private nodeOf(d: Delivery): ScopedNode | null {
     if (!this.graph || !d.nodeIds?.length) return null;
     const id = d.nodeIds[0]!;
+    if (d.projectRoot) return this.projects?.find(id, d.projectRoot)?.ref ?? null;
     if (d.scope && this.graph.has(d.scope)) {
       const node = this.graph.getIn(d.scope, id);
       if (node) return { scope: d.scope, node };
@@ -196,7 +201,8 @@ export class Attributor {
       result.records.push(record);
       const ref = this.nodeOf(d);
       if (ref && this.accounting) {
-        const acc = this.accounting;
+        const acc = ref.projectRoot ? this.projects?.at(ref.projectRoot)?.accounting : this.accounting;
+        if (!acc) return;
         acc.bump(ref.scope, ref.node.id, "delivered", 1);
         acc.use(ref.scope, ref.node, u, outcome === "success" || outcome === "failure" ? outcome : undefined);
         if (probs) {
@@ -218,11 +224,13 @@ export class Attributor {
       const a = answers[`comply.k${k}`];
       const probs = a?.kind === "choice" ? a.probs : undefined;
       if (!probs || !this.accounting) return;
+      const acc = r.ref.projectRoot ? this.projects?.at(r.ref.projectRoot)?.accounting : this.accounting;
+      if (!acc) return;
       result.complyChecked++;
       const n: MemoryNode = r.ref.node;
-      this.accounting.bump(r.ref.scope, n.id, "complied", probs.complied ?? 0);
-      this.accounting.bump(r.ref.scope, n.id, "violated", probs.violated ?? 0);
-      this.accounting.bump(r.ref.scope, n.id, violationCounter(n.urgency), probs.violated ?? 0);
+      acc.bump(r.ref.scope, n.id, "complied", probs.complied ?? 0);
+      acc.bump(r.ref.scope, n.id, "violated", probs.violated ?? 0);
+      acc.bump(r.ref.scope, n.id, violationCounter(n.urgency), probs.violated ?? 0);
       const rec = result.records.find((x) => deliveries.find((d) => d.deliveryId === x.deliveryId)?.nodeIds?.includes(n.id));
       if (rec) rec.comply = { complied: probs.complied ?? 0, violated: probs.violated ?? 0, not_applicable: probs.not_applicable ?? 0 };
     });

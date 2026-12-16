@@ -15,7 +15,7 @@ describe("incremental transcript snapshots", () => {
       { type: "user", isCompactSummary: true, uuid: "s", message: { content: "summary" } },
     ].map((row) => JSON.stringify(row)).join("\n"));
     const message = (id: string, after: string) => ({ type: "realctx2.message" as const, id, after, content: id, timestamp: "", customType: "test" });
-    const result = mergeInjected(entries, [message("a", "up_p"), message("gone", "missing"), message("b", "up_p"), message("first", ""), message("last", "cs_s")], 1);
+    const result = mergeInjected(entries, [message("a", "up_p"), message("gone", "missing"), message("b", "a"), message("first", ""), message("last", "cs_s")], 1);
     expect(result.entries.map((e) => e.id)).toEqual(["first", "up_p", "a", "b", "cs_s", "last", "gone"]);
     expect(result.compactedAt).toBe(4);
     expect(entries).toHaveLength(2);

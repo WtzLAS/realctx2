@@ -98,7 +98,7 @@ export interface StoreEnv {
 
 export function openStore(dir: string, over: Partial<StoreOptions> = {}, env?: StoreEnv): ScopeStore {
   const home = env?.home ?? join(dirname(dir), ".home");
-  const scope = over.scope ?? "personal";
+  const scope = over.scope ?? "project";
   const store = new ScopeStore({
     dir,
     scope,
@@ -113,7 +113,7 @@ export function openStore(dir: string, over: Partial<StoreOptions> = {}, env?: S
 
 export function sharedStore(repo: string, over: Partial<StoreOptions> = {}, env?: StoreEnv): ScopeStore {
   const home = env?.home ?? join(dirname(repo), `.home-${relative(dirname(repo), repo)}`);
-  return openStore(join(repo, ".pi", "realctx2"), { scope: "shared", storeId: "shared-test", git: new Git(repo), journalFile: join(home, "pending-shared.loro"), ...over }, { home, cfg: env?.cfg ?? testConfig() });
+  return openStore(join(repo, ".pi", "realctx2"), { scope: "project", storeJson: { scope: "project-shared" }, counterFlushThreshold: 50, storeId: "shared-test", git: new Git(repo), journalFile: join(home, "pending-shared.loro"), ...over }, { home, cfg: env?.cfg ?? testConfig() });
 }
 
 /** The parts of a document that must converge across peers. */

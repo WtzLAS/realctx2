@@ -255,14 +255,14 @@ export class Instructions {
     const name = basename(abs);
     const parent = dirname(abs);
     const norm = abs.split(sep).join("/");
-    if (/\/\.claude\/rules\/.+\.md$/.test(norm)) return { type: "rules", scope: "shared", dirAbs: norm.slice(0, norm.indexOf("/.claude/rules/")) };
+    if (/\/\.claude\/rules\/.+\.md$/.test(norm)) return { type: "rules", scope: "project", dirAbs: norm.slice(0, norm.indexOf("/.claude/rules/")) };
     const agyRules = /\/(\.agents?|_agents?)\/rules\/.+\.md$/.exec(norm);
-    if (agyRules) return { type: "rules", scope: "shared", dirAbs: norm.slice(0, agyRules.index) };
-    if (basename(parent) === ".claude" && (name === "CLAUDE.md" || name === "CLAUDE.MD")) return { type: "claude", scope: "shared", dirAbs: dirname(parent) };
-    if (name === "AGENTS.override.md") return { type: "override", scope: "shared", dirAbs: parent };
-    if (name === "AGENTS.md" || name === "AGENTS.MD" || name === "GEMINI.md" || name === "GEMINI.MD") return { type: "agents", scope: "shared", dirAbs: parent };
-    if (name === "CLAUDE.md" || name === "CLAUDE.MD") return { type: "claude", scope: "shared", dirAbs: parent };
-    if (name === "CLAUDE.local.md") return { type: "local", scope: "personal", dirAbs: parent };
+    if (agyRules) return { type: "rules", scope: "project", dirAbs: norm.slice(0, agyRules.index) };
+    if (basename(parent) === ".claude" && (name === "CLAUDE.md" || name === "CLAUDE.MD")) return { type: "claude", scope: "project", dirAbs: dirname(parent) };
+    if (name === "AGENTS.override.md") return { type: "override", scope: "project", dirAbs: parent };
+    if (name === "AGENTS.md" || name === "AGENTS.MD" || name === "GEMINI.md" || name === "GEMINI.MD") return { type: "agents", scope: "project", dirAbs: parent };
+    if (name === "CLAUDE.md" || name === "CLAUDE.MD") return { type: "claude", scope: "project", dirAbs: parent };
+    if (name === "CLAUDE.local.md") return { type: "local", scope: "project", dirAbs: parent };
     return null;
   }
 
@@ -378,7 +378,7 @@ export class Instructions {
       const inRepo = root && !relative(root, w).startsWith("..");
       const display = this.display(w);
       const tracked = git && inRepo ? git.isTracked(display) : false;
-      files.push({ abs: w, display, type: "agents", scope: inRepo ? "shared" : "global", dir: inRepo ? relative(root, dirname(w)).split(sep).join("/") : null, tracked, ...(tracked && !git!.committedAsIs(display) ? { uncommitted: true } : {}) });
+      files.push({ abs: w, display, type: "agents", scope: inRepo ? "project" : "global", dir: inRepo ? relative(root, dirname(w)).split(sep).join("/") : null, tracked, ...(tracked && !git!.committedAsIs(display) ? { uncommitted: true } : {}) });
     }
     return files.sort((a, b) => a.display.localeCompare(b.display));
   }
@@ -400,7 +400,7 @@ export class Instructions {
   /** True once any instruction file of this project (or of the home directory) has been ingested. */
   ingestedScopes(): { project: boolean; global: boolean } {
     const has = (scope: ScopeName) => this.s.graph.has(scope) && this.s.graph.sd(scope).sources().some((s) => s.mode === "ingested");
-    return { project: has("shared") || has("personal"), global: has("global") };
+    return { project: has("project"), global: has("global") };
   }
 
   /**
@@ -642,8 +642,7 @@ export class Instructions {
         // imports that resolve outside the repo need the user's confirmation
         if (!io || !(await io.confirm("Import from outside the repository", `${file.display} imports ${target}. Read it?`))) continue;
       }
-      // a shared file's imports from outside the repo go to Project Personal
-      const scope: ScopeName = file.scope === "shared" && !inRepo ? "personal" : file.scope;
+      const scope = file.scope;
       const child: InstructionFile = { abs: target, display: this.display(target), type: "import", scope, dir: file.dir, tracked: false, importedBy: file.display, importLine: imp.text };
       out.push(child);
       if (/\.(md|mdx|markdown)$/i.test(target)) out.push(...(await this.imports(child, io, seen, hop + 1)));
@@ -688,7 +687,7 @@ export class Instructions {
     for (const f of [...discovered, ...imported]) {
       if (opts.signal?.aborted) break;
       if (!this.s.graph.has(f.scope) || !this.s.graph.writable(f.scope)) {
-        problems.push(`${f.display}: the ${f.scope} scope is not available here${f.scope === "shared" ? " (is the project trusted?)" : ""}`);
+        problems.push(`${f.display}: the ${f.scope} scope is not available here`);
         continue;
       }
       try {
@@ -755,7 +754,7 @@ export class Instructions {
       kind: item.kind,
       origin: auto ? "auto-memory" : "instructions",
       scope: auto ? undefined : file.scope,
-      defaultScope: auto ? "personal" : undefined,
+      defaultScope: auto ? "project" : undefined,
       severity: item.severity,
       urgency: auto ? undefined : item.urgency,
       urgencyBy: auto ? undefined : (item.urgencyBy ?? "default"),
@@ -978,10 +977,9 @@ export class Instructions {
     const base = dir ? resolve(this.s.graph.project.cwd, dir) : root;
     const groups = new Map<string, Array<{ node: MemoryNode; note: string }>>();
     const add = (where: string, node: MemoryNode, note = "") => groups.set(where, [...(groups.get(where) ?? []), { node, note }]);
-    for (const ref of this.s.graph.active(["shared", "personal"].filter((s) => this.s.graph.has(s as ScopeName)) as ScopeName[])) {
+    for (const ref of this.s.graph.active(["project"])) {
       const n = ref.node;
-      if (n.kind !== "rule" && n.origin !== "instructions") continue;
-      if (ref.scope === "personal" && n.origin !== "instructions") continue;
+      if (n.sensitivity === "personal" || n.origin !== "instructions") continue;
       const anchors = this.s.paths.displayAnchors(ref).filter((a) => a.anchor.status === "live");
       if (!anchors.length) {
         add("", n);
@@ -1027,7 +1025,7 @@ export class Instructions {
     for (const abs of notes) {
       if (signal?.aborted) return { files: 0, items: 0 };
       // the decision model picks each item's scope, Global included, so the file's scope here is only a default
-      plans.push(await this.planFile({ abs, display: `auto-memory/${basename(abs)}`, type: "auto-memory", scope: this.s.graph.has("personal") ? "personal" : "global", dir: null, tracked: false }, signal));
+      plans.push(await this.planFile({ abs, display: `auto-memory/${basename(abs)}`, type: "auto-memory", scope: this.s.graph.has("project") ? "project" : "global", dir: null, tracked: false }, signal));
     }
     const complete = plans.every((p) => p.uncovered.length === 0 && !p.problems.length);
     const result: IngestResult = { plan: { files: plans, toDelete: [], kept: [], problems: [] }, stored: [], merged: [], conflicts: [], retired: [], deleted: [], changedMeanwhile: [], backedUp: [], dryRun: false };

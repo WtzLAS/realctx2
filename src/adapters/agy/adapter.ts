@@ -2,7 +2,7 @@
  * The Antigravity (`agy`) harness adapter: level L0, memory-only mode.
  *
  * Antigravity manages its own context window; realctx2 provides long-term memory (global,
- * project-personal, project-shared Loro stores), path-anchored rules, pre-edit gates,
+ * project Loro stores), path-anchored rules, pre-edit gates,
  * memory attribution, turn indexing, and memory tools (`search`, `recall`, `inspect`,
  * `remember`, `forget`) over MCP.
  */

@@ -115,13 +115,13 @@ describe("parsing and discovery (§6.9.1)", () => {
     write(repo, "ignored-dir/AGENTS.md", "- inside an ignored directory\n");
     const found = ins.discover({ include: ["agents", "claude", "local", "rules"] });
     expect(found.map((f) => [f.display, f.type, f.scope, f.dir, f.tracked])).toEqual([
-      [".claude/rules/sql.md", "rules", "shared", "", true],
-      ["AGENTS.md", "agents", "shared", "", true],
-      ["CLAUDE.local.md", "local", "personal", "", false],
-      ["CLAUDE.md", "claude", "shared", "", true],
-      ["packages/api/AGENTS.md", "agents", "shared", "packages/api", true],
-      ["packages/api/AGENTS.override.md", "override", "shared", "packages/api", true],
-      ["packages/web/.claude/CLAUDE.md", "claude", "shared", "packages/web", true],
+      [".claude/rules/sql.md", "rules", "project", "", true],
+      ["AGENTS.md", "agents", "project", "", true],
+      ["CLAUDE.local.md", "local", "project", "", false],
+      ["CLAUDE.md", "claude", "project", "", true],
+      ["packages/api/AGENTS.md", "agents", "project", "packages/api", true],
+      ["packages/api/AGENTS.override.md", "override", "project", "packages/api", true],
+      ["packages/web/.claude/CLAUDE.md", "claude", "project", "packages/web", true],
     ]);
     expect(found.find((f) => f.display === "packages/api/AGENTS.md")!.shadowedBy).toBe("packages/api/AGENTS.override.md");
     expect(ins.discover({ include: ["agents"] }).map((f) => f.display)).toEqual(["AGENTS.md", "packages/api/AGENTS.md", "packages/api/AGENTS.override.md"]);
@@ -136,7 +136,7 @@ describe("/realctx2 ingest (§6.9.2)", () => {
     const out = io();
     const res = await ins.ingest({ io: out, dryRun: true });
     expect(res.dryRun).toBe(true);
-    expect(out.out[0]).toContain("AGENTS.md → shared · 4 items · coverage 100%");
+    expect(out.out[0]).toContain("AGENTS.md → project · 4 items · coverage 100%");
     expect(out.out[0]).toContain("§ Project / Database");
     expect(out.out[0]).toMatch(/\[MUST · \w+ · \. · commands: prisma migrate reset\*\] Never run `prisma migrate reset`/);
     expect(out.out[0]).toContain("Files that will be deleted after ingest:\n  AGENTS.md (tracked: git history keeps it)");
@@ -161,13 +161,13 @@ describe("/realctx2 ingest (§6.9.2)", () => {
     expect(res.deleted.sort()).toEqual(["AGENTS.md", "CLAUDE.local.md", "packages/api/AGENTS.md"]);
     expect(res.backedUp).toEqual(["CLAUDE.local.md"]);
     expect(readFileSync(join(res.backupDir!, "CLAUDE.local.md"), "utf8")).toBe("- I prefer vim keys.\n");
-    // tracked deletions show up in git status next to the new update files, so both land in one commit
+    // tracked deletions show up in git status, memory files do not
     const status = git(repo, "status", "--porcelain");
     expect(status).toContain("D AGENTS.md");
     expect(status).toContain(" D packages/api/AGENTS.md");
-    expect(status).toContain("?? .pi/");
-    const rules = w.graph.all(["shared"]).map((r) => r.node);
-    expect(rules.length).toBe(5);
+    expect(status).not.toContain("?? .pi/");
+    const rules = w.graph.all(["project"]).map((r) => r.node);
+    expect(rules.length).toBe(6);
     for (const n of rules) expect(n).toMatchObject({ origin: "instructions", pinned: true, layer: "long", status: "active" });
     const reset = rules.find((n) => n.text.includes("prisma migrate reset"))!;
     expect(reset).toMatchObject({ kind: "rule", severity: "must", triggers: { on: ["command"], commands: ["prisma migrate reset*"] } });
@@ -177,18 +177,17 @@ describe("/realctx2 ingest (§6.9.2)", () => {
     const fact = rules.find((n) => n.text.startsWith("The API lives"))!;
     expect(fact).toMatchObject({ kind: "fact", anchors: [expect.objectContaining({ role: "about" })] });
     const api = rules.find((n) => n.text.includes("handlers must stay thin"))!;
-    expect(w.paths.displayAnchors({ scope: "shared", node: api }).map((a) => a.at)).toEqual(["packages/api/**"]);
-    // CLAUDE.local.md goes to Project Personal
-    expect(w.graph.all(["personal"]).map((r) => r.node.text)).toEqual(["I prefer vim keys."]);
+    expect(w.paths.displayAnchors({ scope: "project", node: api }).map((a) => a.at)).toEqual(["packages/api/**"]);
+    // CLAUDE.local.md stays in the same local project
+    expect(w.graph.all(["project"]).map((r) => r.node.text)).toContain("I prefer vim keys.");
     // the sources map remembers each file's hash and its section → item mapping
-    const src = w.graph.sd("shared").getSource("AGENTS.md")!;
+    const src = w.graph.sd("project").getSource("AGENTS.md")!;
     expect(src.mode).toBe("ingested");
     expect(Object.keys(src.sections).sort()).toEqual(["Project", "Project / Build", "Project / Database"]);
     expect(src.sections["Project / Database"]!.itemIds.length).toBe(2);
     // delivery: the API rule arrives with a file under packages/api; root rules are in the always-on section
     const d = new PathDelivery(w);
-    const mine = w.graph.all(["personal"])[0]!.node; // a personal root rule is always-on too
-    expect(d.projectRules().ids.sort()).toEqual([...rules.filter((n) => n.kind === "rule" && n !== api), mine].map((n) => n.id).sort());
+    expect(d.projectRules().ids.sort()).toEqual(rules.filter((n) => n.kind === "rule" && n !== api).map((n) => n.id).sort());
     const block = d.block({ action: "read", paths: ["packages/api/src/index.ts"] }, { visible: (id) => d.projectRules().ids.includes(id), turnTokensLeft: 1500 })!;
     expect(block.text).toContain("packages/api/** (from packages/api/AGENTS.md)");
     // ignoring afterwards, in both harnesses
@@ -250,7 +249,7 @@ describe("/realctx2 ingest (§6.9.2)", () => {
     const flagged = root.items.find((i) => i.text.startsWith("The API lives"))!;
     expect(flagged.quoteOk).toBe(false);
     expect(out.out[0]).toContain("⚠ quote does not match the cited lines");
-    expect(w.graph.all(["shared"]).find((r) => r.node.text.startsWith("The API lives"))!.node.evidence[0]!.verified).toBe(false);
+    expect(w.graph.all(["project"]).find((r) => r.node.text.startsWith("The API lives"))!.node.evidence[0]!.verified).toBe(false);
     // the docs file never reaches full coverage: its items are stored, but the file is not deleted
     const docs = res.plan.files.find((p) => p.file.display === "docs/AGENTS.md")!;
     expect(docs.uncovered).toEqual([2]);
@@ -271,7 +270,7 @@ describe("/realctx2 ingest (§6.9.2)", () => {
     w.aux.on("ingest.slicer", fakeSlicer({ anchorFor: (t) => (t.includes("Schema edits") ? [{ kind: "file", path: "packages/api/prisma/schema.prisma", role: "applies" }, { kind: "file", path: "packages/api/missing.ts", role: "applies" }, { kind: "file", path: "../outside.ts", role: "applies" }] : []) }));
     const out = io();
     const res = await ins.ingest({ io: out, include: ["agents", "rules"] });
-    const nodes = w.graph.all(["shared"]).map((r) => r);
+    const nodes = w.graph.all(["project"]).map((r) => r);
     expect(nodes.map((r) => r.node.text).sort()).toEqual(["SQL keywords must be uppercase.", "Schema edits must be followed by codegen."]);
     const schema = nodes.find((r) => r.node.text.startsWith("Schema"))!;
     expect(w.paths.displayAnchors(schema).map((a) => a.at)).toEqual(["packages/api/prisma/schema.prisma"]);
@@ -279,7 +278,7 @@ describe("/realctx2 ingest (§6.9.2)", () => {
     expect(out.out[0]).toContain("⚠ anchor does not resolve: ../outside.ts");
     const sql = nodes.find((r) => r.node.text.startsWith("SQL"))!;
     expect(sql.node.anchors.map((a) => a.glob).sort()).toEqual(["**/*.sql", "db/**"]);
-    expect(out.out[0]).toContain("packages/api/AGENTS.md → shared · 0 items");
+    expect(out.out[0]).toContain("packages/api/AGENTS.md → project · 0 items");
     expect(out.out[0]).toContain("replaced by packages/api/AGENTS.override.md: not sliced");
     expect(res.deleted.sort()).toEqual([".claude/rules/sql.md", "packages/api/AGENTS.md", "packages/api/AGENTS.override.md"]);
     void repo;
@@ -303,22 +302,22 @@ describe("/realctx2 ingest (§6.9.2)", () => {
     expect(existsSync(join(repo, "docs/conventions.md"))).toBe(true); // imported files are never deleted
     expect(existsSync(join(repo, "package.json"))).toBe(true);
     expect(existsSync(outside)).toBe(true);
-    const shared = w.graph.all(["shared"]).map((r) => r.node);
+    const shared = w.graph.all(["project"]).map((r) => r.node);
     const conv = shared.find((n) => n.text.includes("doc comments"))!;
     expect(conv.source!.file).toBe("docs/conventions.md"); // imported lines keep the imported file as their source
     const pointer = shared.find((n) => n.source?.file === "package.json")!;
     expect(pointer.text).toBe("- The npm scripts are listed in package.json.");
-    expect(w.paths.displayAnchors({ scope: "shared", node: pointer }).map((a) => a.at)).toEqual(["package.json"]);
-    // a shared file's import from outside the repo goes to Project Personal
-    expect(w.graph.all(["personal"]).map((r) => r.node.text)).toEqual(["Handbook rule: reviews must be answered within a day."]);
+    expect(w.paths.displayAnchors({ scope: "project", node: pointer }).map((a) => a.at)).toEqual(["package.json"]);
+    // imports from outside the repo stay local
+    expect(w.graph.all(["project"]).map((r) => r.node.text)).toContain("Handbook rule: reviews must be answered within a day.");
     expect(shared.find((n) => n.text.startsWith("See @"))!.sensitivity).toBe("normal"); // a temp-dir path is not a secret
-    expect(w.graph.sd("shared").sources().map((s) => [s.file, s.mode]).sort()).toEqual([["AGENTS.md", "ingested"], ["CLAUDE.md", "ingested"], ["docs/conventions.md", "import"], ["package.json", "pointer"]]);
+    expect(w.graph.sd("project").sources().map((s) => [s.file, s.mode]).sort()).toEqual(expect.arrayContaining([["AGENTS.md", "ingested"], ["CLAUDE.md", "ingested"], ["docs/conventions.md", "import"], ["package.json", "pointer"]]));
     // the importing file is gone, so realctx2 stands in for the import: a changed file is re-sliced
     expect(ins.changedImports()).toEqual([]);
     write(repo, "docs/conventions.md", "# Conventions\n- Functions must have doc comments.\n- Modules must have a README.\n");
     expect(ins.changedImports().map((f) => f.display)).toEqual(["docs/conventions.md"]);
     expect(await ins.resliceImports()).toBe(1);
-    const after = w.graph.active(["shared"]).map((r) => r.node.text);
+    const after = w.graph.active(["project"]).map((r) => r.node.text);
     expect(after).toEqual(expect.arrayContaining(["Functions must have doc comments.", "Modules must have a README."]));
     expect(after.filter((t) => t.includes("doc comments")).length).toBe(1);
     expect(ins.changedImports()).toEqual([]);
@@ -329,7 +328,7 @@ describe("/realctx2 ingest (§6.9.2)", () => {
     const { repo, w, ins } = ingestWorld({ "AGENTS.md": ROOT_AGENTS });
     await ins.ingest({ io: io() });
     commitAll(repo, "ingested");
-    const before = new Map(w.graph.active(["shared"]).map((r) => [r.node.text, r.node.id]));
+    const before = new Map(w.graph.active(["project"]).map((r) => [r.node.text, r.node.id]));
     expect(ins.reappeared()).toEqual([]);
     // a teammate without realctx2 brings the file back, with one section edited
     write(repo, "AGENTS.md", ROOT_AGENTS.replace("- You should prefer small migrations.", "- You should prefer small, reversible migrations.\n- Migrations must be reviewed."));
@@ -339,7 +338,7 @@ describe("/realctx2 ingest (§6.9.2)", () => {
     const out = io();
     const res = await ins.ingest({ io: out, paths: ["AGENTS.md"] });
     expect(out.out[0]).toContain("2 unchanged section(s)");
-    const now = new Map(w.graph.active(["shared"]).map((r) => [r.node.text, r.node.id]));
+    const now = new Map(w.graph.active(["project"]).map((r) => [r.node.text, r.node.id]));
     // the Build section did not change: same nodes, same IDs
     expect(now.get("Always use pnpm; never use npm.")).toBe(before.get("Always use pnpm; never use npm."));
     expect([...now.keys()].sort()).toEqual(["Always use pnpm; never use npm.", "Migrations must be reviewed.", "Never run `prisma migrate reset`; the dev database is shared.", "The API lives in packages/api.", "You should prefer small, reversible migrations."].sort());
@@ -352,16 +351,16 @@ describe("/realctx2 ingest (§6.9.2)", () => {
     const { w, ins } = ingestWorld({ "AGENTS.md": "- Always use pnpm; never use npm.\n- Tests must run with --runInBand.\n" }, { embeddings: "dense" });
     const writer = new MemoryWriter(w);
     const [dup, contra] = await writer.write([
-      { text: "Always use pnpm; never use npm.", origin: "harvest", scope: "shared", urgency: "caption", skipConflicts: true },
-      { text: "Tests must run without --runInBand.", origin: "harvest", scope: "shared", urgency: "caption", skipConflicts: true },
+      { text: "Always use pnpm; never use npm.", origin: "harvest", scope: "project", urgency: "caption", skipConflicts: true },
+      { text: "Tests must run without --runInBand.", origin: "harvest", scope: "project", urgency: "caption", skipConflicts: true },
     ]);
-    w.graph.sd("shared").incCounter(dup!.id!, "used", 3);
-    w.graph.commit("shared");
+    w.graph.sd("project").incCounter(dup!.id!, "used", 3);
+    w.graph.commit("project");
     w.decision.on("write.conflict", (_e, qs) => Object.fromEntries(qs.map((q) => [q.name, { contradictory: 0.9, compatible: 0.05 }])));
     const res = await ins.ingest({ io: io() });
     expect(res.merged).toEqual([dup!.id]);
     expect(res.conflicts).toEqual([contra!.id]);
-    const item = w.graph.active(["shared"]).find((r) => r.node.origin === "instructions" && r.node.text.includes("pnpm"))!;
+    const item = w.graph.active(["project"]).find((r) => r.node.origin === "instructions" && r.node.text.includes("pnpm"))!;
     expect(item.node.counters.used).toBe(3); // provenance and use counters are kept
     expect(w.graph.get(dup!.id!)!.node).toMatchObject({ status: "archived", statusReason: `merged into instruction m:${item.node.id}` });
     // the instruction wins in delivery until the user reviews the conflict
@@ -418,7 +417,7 @@ describe("/realctx2 ingest (§6.9.2)", () => {
     writeFileSync(join(dir, "debugging.md"), "- The flaky test is fixed by awaiting navigation.\n");
     w.decision.on("write.route", (ev, qs) => Object.fromEntries(qs.map((q): [string, number | Record<string, number>] => {
       const text = ev.memories.find((m: { id: string }) => m.id === q.name.split(".")[1]).text as string;
-      if (q.name.startsWith("scope.")) return [q.name, text.includes("tabs") ? { global: 0.9 } : { project_personal: 0.9 }];
+      if (q.name.startsWith("scope.")) return [q.name, text.includes("tabs") ? { global: 0.9 } : { project: 0.9 }];
       if (q.name.startsWith("urgency.")) return [q.name, { caption: 0.9 }];
       return [q.name, 0.01];
     })));
@@ -428,7 +427,7 @@ describe("/realctx2 ingest (§6.9.2)", () => {
     expect(listTree(res.backupDir!).sort()).toEqual(["MEMORY.md", "debugging.md"]);
     expect(listTree(dir)).toEqual([]);
     const all = w.graph.all();
-    expect(all.map((r) => [r.scope, r.node.origin, r.node.pinned, r.node.layer]).sort()).toEqual([["global", "auto-memory", false, "short"], ["personal", "auto-memory", false, "short"], ["personal", "auto-memory", false, "short"]]);
+    expect(all.map((r) => [r.scope, r.node.origin, r.node.pinned, r.node.layer]).sort()).toEqual([["global", "auto-memory", false, "short"], ["project", "auto-memory", false, "short"], ["project", "auto-memory", false, "short"]]);
     expect(await ins.importAutoMemory()).toMatchObject({ files: 0 });
     w.close();
   });
@@ -445,14 +444,14 @@ describe("re-verification (§6.8.6)", () => {
     const lifecycle = new Lifecycle(w);
     const rv = new Reverifier(w, { writer, lifecycle, review: new ReviewQueue(w.layout.queueDir) });
     const add = async (text: string, extra: Record<string, unknown> = {}) => {
-      const [r] = await writer.write([{ text, origin: "harvest", scope: "personal", urgency: "hint", paths: ["src/auth/tokenCache.ts"], skipConflicts: true, skipDedup: true, sourceTexts: [CODE], ...extra }]);
+      const [r] = await writer.write([{ text, origin: "harvest", scope: "project", urgency: "hint", paths: ["src/auth/tokenCache.ts"], skipConflicts: true, skipDedup: true, sourceTexts: [CODE], ...extra }]);
       return r!.id!;
     };
     const edit = (content: string) => {
       write(repo, "src/auth/tokenCache.ts", content);
       w.paths.noteWrite("src/auth/tokenCache.ts");
-      w.graph.commit("personal");
-      w.graph.commit("shared");
+      w.graph.commit("project");
+      w.graph.commit("project");
     };
     return { repo, w, rv, add, edit };
   }
@@ -478,7 +477,7 @@ describe("re-verification (§6.8.6)", () => {
     const changed = await t.add("refresh() calls fetchToken() to get a token.", { evidence: [{ quote: "this.pending = fetchToken();", source: { type: "file", ref: "src/auth/tokenCache.ts:4" } }] });
     const obsolete = await t.add("refresh() returns the pending promise.", { evidence: [{ quote: "return this.pending;", source: { type: "file", ref: "src/auth/tokenCache.ts:5" } }] });
     const unclear = await t.add("The cache is thread-safe by design.", {});
-    t.w.graph.sd("personal").incCounter(changed, "used", 2);
+    t.w.graph.sd("project").incCounter(changed, "used", 2);
     const NEW = "export class TokenCache {\n  private pending = null;\n  async refresh() {\n    if (!this.pending) this.pending = requestToken({ retries: 3 });\n    return await this.pending.finally(() => (this.pending = null));\n  }\n}\n";
     t.edit(NEW);
     let prompt = "";
@@ -550,21 +549,12 @@ describe("re-verification (§6.8.6)", () => {
     t.w.close();
   });
 
-  it("checks shared memories against HEAD and waits while the working copy differs", async () => {
+  it("checks project memories against the working tree", async () => {
     const t = await setup();
-    const id = await t.add("TokenCache.refresh is single-flight.", { scope: "shared", evidence: [{ quote: "if (!this.pending) this.pending = fetchToken();", source: { type: "file", ref: "src/auth/tokenCache.ts:4" } }] });
-    t.edit(CODE.replace("fetchToken", "requestToken"));
-    let report = await t.rv.run();
-    expect(report.waiting).toEqual(["src/auth/tokenCache.ts"]); // uncommitted work never rewrites team memory
-    expect(report.files).toBe(0);
-    git(t.repo, "checkout", "--", "src/auth/tokenCache.ts"); // the experiment is thrown away
-    t.w.paths.noteWrite("src/auth/tokenCache.ts");
-    report = await t.rv.run();
-    expect(report.files).toBe(0);
-    // a committed change is checked
+    const id = await t.add("TokenCache.refresh is single-flight.", { scope: "project", evidence: [{ quote: "if (!this.pending) this.pending = fetchToken();", source: { type: "file", ref: "src/auth/tokenCache.ts:4" } }] });
     t.edit(CODE.replace("export class", "// v2\nexport class"));
     commitAll(t.repo, "comment");
-    report = await t.rv.run();
+    const report = await t.rv.run();
     expect(report.holdsModelFree).toEqual([id]);
     t.w.close();
   });

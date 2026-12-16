@@ -43,9 +43,9 @@ export function checkAuxBash(command: string, o: { cfg: Config; cwd: string; roo
   }
   const mem = o.memory;
   if (mem && o.cfg.urgency.gate !== "off") {
-    const event = pathEventOf("bash", { command }, { cwd: o.cwd, rel: (p, cwd) => mem.paths.rel(p, cwd) });
+    const event = pathEventOf("bash", { command }, { cwd: o.cwd, rel: (p, cwd) => mem.projects.eventPath(p, cwd) });
     // an aux session has no intent of its own: every matching `immediate` memory blocks
-    const decision = event ? mem.delivery.gate(event, { gated: () => false, shownFull: () => false }) : null;
+    const decision = event ? mem.projects.gate(event, { gated: () => false, shownFull: () => false }) : null;
     if (decision) return `blocked by memory: ${decision.reason}`;
   }
   return null;

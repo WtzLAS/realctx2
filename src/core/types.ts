@@ -24,6 +24,8 @@ export interface Intent {
   guidanceEntryId: string;
   openedRound: number;
   status: IntentStatus;
+  /** An open to-do waiting for its turn under parentId; it governs no transcript yet. */
+  queued?: true;
   closedEntryId?: string;
 }
 
@@ -75,6 +77,7 @@ export interface Delivery {
   id: string; // what was delivered: "m:…", "t:…", "r:…" or "o:…"
   kind: "card" | "archive" | "found";
   nodeIds?: string[];
+  projectRoot?: string;
   scope?: ScopeName;
   channel: DeliveryChannel;
   entryId: string; // where it entered context
@@ -395,7 +398,7 @@ export interface EmbeddingClient<K extends "dense" | "multivector"> {
 }
 
 // ───────────────────────────── Memory graph (§6.2)
-export type ScopeName = "global" | "personal" | "shared";
+export type ScopeName = "global" | "project";
 export type Layer = "short" | "long";
 export type Kind = "fact" | "procedure" | "episode" | "concept" | "preference" | "rule";
 export type Status = "active" | "dormant" | "archived" | "purged";
@@ -592,6 +595,8 @@ export interface PathNodeData {
 
 /** A memory together with the scope it lives in. */
 export interface ScopedNode {
+  /** Set when a project memory belongs to another root. */
+  projectRoot?: string;
   scope: ScopeName;
   node: MemoryNode;
 }

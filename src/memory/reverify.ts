@@ -9,7 +9,7 @@ import { join } from "node:path";
 import type { MemoryNode, ScopedNode, ScopeName } from "../core/types.ts";
 import { binaryP } from "../providers/decision.ts";
 import { appendJsonl, readJsonl, writeFileAtomic } from "../util/fs.ts";
-import { blobHash, runSync } from "../util/git.ts";
+import { runSync } from "../util/git.ts";
 import { clipTokens, normalizeForMatch, sanitize, verifyQuote } from "../util/text.ts";
 import type { Lifecycle } from "./lifecycle.ts";
 import { declaresSymbol } from "./paths.ts";
@@ -143,15 +143,7 @@ export class Reverifier {
     this.review = deps.review;
   }
 
-  private readFor(scope: ScopeName, path: string): { content: string | null; blob: string | null; wait: boolean } {
-    const git = this.s.graph.project.git?.isRepo() ? this.s.graph.project.git : null;
-    // shared memories are checked against committed code, so discarded work never rewrites team memory
-    if (scope === "shared" && git && this.s.cfg.reverify.sharedAgainst === "HEAD") {
-      // Wait on both uncommitted diffs (exit 1) and git errors (exit >1) rather than misreading a file as deleted.
-      if (git.git(["diff", "--quiet", "HEAD", "--", path]).code !== 0) return { content: null, blob: null, wait: true };
-      const bytes = git.showBytes("HEAD", path);
-      return bytes ? { content: bytes.toString("utf8"), blob: blobHash(bytes), wait: false } : { content: null, blob: null, wait: false };
-    }
+  private readFor(path: string): { content: string | null; blob: string | null; wait: boolean } {
     const blob = this.s.paths.blobOf(path);
     if (!blob) return { content: null, blob: null, wait: false };
     try {
@@ -187,7 +179,7 @@ export class Reverifier {
             // a file that is gone is checked right away
           }
         }
-        const read = this.readFor(scope, path);
+        const read = this.readFor(path);
         if (read.wait) {
           waiting.push(path);
           return;
@@ -208,7 +200,7 @@ export class Reverifier {
           if ((a.kind !== "file" && a.kind !== "symbol") || a.status !== "live" || !a.pathId) continue;
           const entry = sd.pathEntry(a.pathId);
           if (!entry || entry.data.status !== "live") continue;
-          const current = scope === "shared" && this.s.cfg.reverify.sharedAgainst === "HEAD" ? null : entry.data.blob;
+          const current = entry.data.blob;
           const changed = a.seenBlob ? (current ? current !== a.seenBlob : this.s.paths.blobOf(entry.path) !== a.seenBlob) : false;
           if (!changed && !node.flags?.includes("reverify")) continue;
           if (this.tried.get(`${scope}:${node.id}`) === (entry.data.blob ?? "")) continue;
@@ -302,7 +294,7 @@ export class Reverifier {
       report.auxSessions++;
       const res = await this.s.aux.run<{ verdicts: Array<{ id: string; verdict: Verdict; evidence?: Array<{ path: string; lines?: string; quote: string }>; replacement?: { title?: string; text: string } }> }>({
         role: "reverify",
-        instructions: `Check whether each memory still holds for the code as it is now${grp.scope === "shared" ? " (the committed version)" : ""}. The file ${grp.path || "(a path named in the memory moved or was deleted)"} changed since the memories were written. Use your tools to read the code. For each memory return a verdict: "holds" (still true), "changed" (true in a different form: give a replacement that states the current truth), "obsolete" (no longer true and nothing replaces it), or "unclear". Quote the lines you rely on as evidence, with their path.`,
+        instructions: `Check whether each memory still holds for the code as it is now. The file ${grp.path || "(a path named in the memory moved or was deleted)"} changed since the memories were written. Use your tools to read the code. For each memory return a verdict: "holds" (still true), "changed" (true in a different form: give a replacement that states the current truth), "obsolete" (no longer true and nothing replaces it), or "unclear". Quote the lines you rely on as evidence, with their path.`,
         data: [
           ...rest.map((n) => ({ label: `MEMORY ${n.id}`, text: `${n.kind}${n.severity ? ` (${n.severity})` : ""} · as of ${(n.validFrom ?? n.createdAt).slice(0, 10)}\n${n.text}\n${n.evidence.map((e) => `evidence: "${e.quote}" — ${e.source.ref}`).join("\n")}` })),
           ...(diff ? [{ label: `DIFF of ${grp.path} since the verified version`, text: diff }] : []),
@@ -320,7 +312,7 @@ export class Reverifier {
         // quotes in the evidence are verified against the files
         const backed = evidence.filter((e) => {
           const rel = this.s.paths.rel(e.path, g.project.root ?? undefined);
-          const content = rel === grp.path ? grp.content : rel ? this.readFor(grp.scope, rel).content : null;
+          const content = rel === grp.path ? grp.content : rel ? this.readFor(rel).content : null;
           return !!content && verifyQuote(e.quote, content);
         });
         if (!v || v.verdict === "unclear" || (v.verdict !== "holds" && !backed.length)) {
@@ -381,7 +373,7 @@ export class Reverifier {
   /**
    * The user settled a review of this memory against the code as it is now (approved a change, or
    * kept the text): its file anchors take the current blobs, so the same verdict is not queued again
-   * until the file changes. Anchors whose file is still changing (shared, against HEAD) are left.
+   * until the file changes. Anchors whose file is still changing are left.
    */
   acknowledge(ref: ScopedNode): void {
     const g = this.s.graph;
@@ -393,7 +385,7 @@ export class Reverifier {
       if ((a.kind !== "file" && a.kind !== "symbol") || a.status !== "live" || !a.pathId) continue;
       const path = sd.pathOf(a.pathId);
       if (path === null) continue;
-      const read = this.readFor(ref.scope, path);
+      const read = this.readFor(path);
       if (!read.wait && read.blob && a.seenBlob !== read.blob) sd.setAnchor(node.id, { ...a, seenBlob: read.blob });
     }
     sd.patchNode(node.id, { verifiedAt: this.s.clock().toISOString(), flags: (node.flags ?? []).filter((f) => f !== "reverify") });

@@ -19,14 +19,16 @@ import { errMsg } from "../util/errors.ts";
 import { randomId8 } from "../util/ids.ts";
 import { normalizeCommandParts } from "../util/shell.ts";
 import { toolNames } from "../tools/env.ts";
-import { clipWords, estimateTokens, extractPathTokens, headTail, ngramOverlap, sanitize } from "../util/text.ts";
+import { estimateTokens, extractPathTokens, headTail, ngramOverlap } from "../util/text.ts";
 import { type BlobStore, guardToolResult } from "./archive.ts";
 import { Attributor } from "./attribution.ts";
 import { checkInvariants, Consolidator, planReplace, renderForAux, type ReplacePlan, spanFingerprint } from "./consolidate.ts";
 import { Harvester } from "./harvest.ts";
+import { IntentManager, type IntentActionInput } from "./intents.ts";
+export type { IntentActionInput, IntentSpec } from "./intents.ts";
 import { type DriftAdvisory, Janus, type JanusInput } from "./janus.ts";
 import { Palim } from "./palim.ts";
-import { GUIDANCE_TYPE, renderDriftReminder, renderEmptyReminder, renderLateCards, renderPalim, renderPrecip, renderReinjection, renderReminder } from "./render.ts";
+import { GUIDANCE_TYPE, renderDriftReminder, renderEmptyReminder, renderLateCards, renderOpenPurposes, renderPalim, renderPrecip, renderReinjection, renderReminder } from "./render.ts";
 import { alignToUnits, latestRoundStart, roundCount, sumTokens, toUnits, type Unit, workingTail } from "./rounds.ts";
 import { SessionState } from "./state.ts";
 
@@ -69,23 +71,20 @@ export interface PendingDelivery {
   kind: Delivery["kind"];
   channel: DeliveryChannel;
   nodeIds?: string[];
+  projectRoot?: string;
   scope?: ScopeName;
   text: string;
   signature?: string[];
   full?: boolean;
 }
 
-export type IntentActionInput =
-  | { action: "open"; label: string; reason?: string; done: string; giveUp?: string }
-  | { action: "close"; outcome?: IntentOutcome; count?: number; all?: boolean }
-  | { action: "shift"; label: string; reason?: string; done: string; giveUp?: string; outcome?: IntentOutcome; count?: number; all?: boolean }
-  | { action: "update"; label?: string; reason?: string; done?: string; giveUp?: string };
 
 export interface IntentActionResult {
   ok: boolean;
   error?: string;
   action: IntentActionInput["action"];
   closed: Array<{ intent: Intent; outcome: IntentOutcome }>;
+  /** Newly active intent, including a queued to-do advanced by close. */
   opened: Intent | null;
   updated: Intent | null;
   stack: Intent[];
@@ -212,7 +211,7 @@ export class ContextEngine {
     };
     this.janus = new Janus({ cfg: o.cfg, decision: o.decision });
     this.consolidator = new Consolidator({ aux, maxInputTokens: () => Math.max(8000, Math.floor(this.window() * 0.4)) });
-    this.attributor = new Attributor({ cfg: o.cfg, decision: o.decision, graph: this.memory?.graph, delivery: this.memory?.delivery, accounting: this.memory?.accounting, log: this.memory?.evoLog });
+    this.attributor = new Attributor({ cfg: o.cfg, decision: o.decision, graph: this.memory?.graph, delivery: this.memory?.delivery, accounting: this.memory?.accounting, projects: this.memory?.projects, log: this.memory?.evoLog });
     this.harvester = new Harvester({
       memory: this.memory,
       sessionId: o.sessionId,
@@ -303,6 +302,13 @@ export class ContextEngine {
     this.indexedEntries = null;
     this.pending = emptyBatch();
     this.unresolvedDeliveries = [];
+    for (const intent of this.state.recovered) {
+      const last = this.state.intents.get(this.state.closedOrder.at(-1) ?? "");
+      const afterId = last?.closedEntryId ?? "";
+      intent.openedRound = this.round;
+      this.pendingStarts.set(intent.id, { afterId: this.index.has(afterId) ? afterId : "", skipUser: false });
+      this.emit({ type: "realctx2.intent", intent: { ...intent } }, false);
+    }
     this.resolveIds();
     await this.palim.refreshOccupancy();
   }
@@ -320,7 +326,7 @@ export class ContextEngine {
 
   /** Fill in entry ids the harness assigned after we handed it guidance and tool results. */
   private resolveIds(): void {
-    for (const intent of this.state.stack) {
+    for (const intent of this.state.activeStack) {
       if (intent.guidanceEntryId && this.index.has(intent.guidanceEntryId)) {
         this.pendingStarts.delete(intent.id);
         continue;
@@ -334,6 +340,13 @@ export class ContextEngine {
           this.emit({ type: "realctx2.intent", intent: { ...intent } }, false);
           continue;
         }
+      }
+      // A compaction can replace the entire prefix including an active purpose's
+      // anchor. Never edit the summary itself; planReplace skips fixed entries.
+      if (!start && intent.guidanceEntryId && this.entries[0]?.kind === "summary") {
+        intent.guidanceEntryId = this.entries[0].id;
+        this.emit({ type: "realctx2.intent", intent: { ...intent } }, false);
+        continue;
       }
       const e = this.entries.find((x) => x.kind === "custom_message" && x.customType === GUIDANCE_TYPE && (x.details as { intentId?: string } | undefined)?.intentId === intent.id);
       if (e && intent.guidanceEntryId !== e.id) {
@@ -399,6 +412,7 @@ export class ContextEngine {
       kind: p.kind,
       nodeIds: p.nodeIds,
       scope: p.scope,
+      projectRoot: p.projectRoot,
       channel: p.channel,
       entryId: where.entryId ?? "",
       intentId: this.state.innermost()?.id ?? null,
@@ -446,7 +460,7 @@ export class ContextEngine {
 
   private deliverShown(shown: Shown[], channel: DeliveryChannel, where: { toolCallId?: string; guidanceKey?: string; subagent?: boolean }): void {
     for (const s of shown) {
-      this.deliver({ id: `m:${s.ref.node.id}`, kind: "card", channel, nodeIds: [s.ref.node.id], scope: s.ref.scope, text: s.full ? s.ref.node.text : s.ref.node.title, signature: s.ref.node.signature, full: s.full }, where);
+      this.deliver({ id: `m:${s.ref.node.id}`, kind: "card", channel, nodeIds: [s.ref.node.id], scope: s.ref.scope, projectRoot: s.ref.projectRoot, text: s.full ? s.ref.node.text : s.ref.node.title, signature: s.ref.node.signature, full: s.full }, where);
     }
   }
 
@@ -580,24 +594,9 @@ export class ContextEngine {
     const innermost = this.state.innermost();
     if (innermost) this.lastReminderRound.set(innermost.id, this.round);
     else this.lastEmptyReminderRound = this.round;
-    return this.guidance(renderDriftReminder(pending.advisory.summary, this.state.stack), { drift: pending.advisory.kind });
+    return this.guidance(renderDriftReminder(pending.advisory.summary, this.state.activeStack), { drift: pending.advisory.kind });
   }
 
-  private async findDuplicateOpen(label: string, open: Intent[], signal?: AbortSignal): Promise<Intent | null> {
-    const lower = label.toLowerCase();
-    for (const i of open) {
-      if (i.label.toLowerCase() === lower) return i;
-      if (this.memory?.sim) {
-        const pair = await this.memory.sim.textPair(label, i.label, signal);
-        if (pair.sim >= this.memory.sim.threshold("intentDuplicate", pair.mode)) return i;
-      }
-    }
-    return null;
-  }
-
-  private cleanLabel(raw: string): string {
-    return clipWords(sanitize(raw).replace(/\s+/g, " ").trim(), 12).replace(/[."]+$/, "");
-  }
 
   /**
    * Execute an `intent` tool action from the main model: open, close, shift, or update.
@@ -618,7 +617,14 @@ export class ContextEngine {
     });
     if (this.light) return err("Intent tracking is disabled in light mode (sub-sessions).");
     if (!this.contextEnabled()) return err("The context engine is disabled for this model (maxWindow = 0).");
+    const version = this.stackVersion;
+    if (opts.signal?.aborted) return err("Intent action cancelled.");
     await this.refresh();
+    const manager = new IntentManager(this.memory?.sim);
+    const plan = await manager.plan(input, this.state, this.round, this.cfg.janus.maxDepth, opts.signal);
+    if (opts.signal?.aborted) return err("Intent action cancelled.");
+    if (version !== this.stackVersion) return err("The intent stack changed during validation. Retry the action.");
+    if ("error" in plan) return err(plan.error);
 
     // Locate the current active assistant round (if already recorded) so closures end before it
     // and newly opened intents begin cleanly at it without overlapping spans.
@@ -630,23 +636,8 @@ export class ContextEngine {
     const priorLeaf = inActiveRound ? (lastUnit!.start > 0 ? this.entries[lastUnit!.start - 1]!.id : "") : (this.entries.at(-1)?.id ?? "");
     const openStartId = inActiveRound ? this.entries[lastUnit!.start]!.id : undefined;
 
-    if (input.action === "update") {
-      const cur = this.state.innermost();
-      if (!cur) return err("There is no open intent to update. Use action \"open\" first.");
-      const nextLabel = input.label !== undefined ? this.cleanLabel(input.label) : cur.label;
-      const nextReason = input.reason !== undefined ? sanitize(input.reason).trim() : cur.reason;
-      const nextDone = input.done !== undefined ? sanitize(input.done).trim() : cur.success;
-      const nextGiveUp = input.giveUp !== undefined ? sanitize(input.giveUp).trim() : cur.failure;
-      if (input.label === undefined && input.reason === undefined && input.done === undefined && input.giveUp === undefined) {
-        return err("update requires at least one of label, reason, done, or give_up.");
-      }
-      if (!nextLabel) return err("label must be non-empty.");
-      if (!nextDone) return err("done must be non-empty.");
-      if (nextLabel.toLowerCase() !== cur.label.toLowerCase()) {
-        const dup = await this.findDuplicateOpen(nextLabel, this.state.stack.slice(0, -1), opts.signal);
-        if (dup) return err(`"${nextLabel}" duplicates the open intent "${dup.label}".`);
-      }
-      const updated: Intent = { ...cur, label: nextLabel, reason: nextReason, success: nextDone, failure: nextGiveUp };
+    if ("updated" in plan) {
+      const { updated } = plan;
       this.emit({ type: "realctx2.intent", intent: updated });
       if (this.memory) this.memory.recordPurpose(updated.id, `${updated.label}\n${updated.reason}`);
       this.stackVersion++;
@@ -656,84 +647,49 @@ export class ContextEngine {
       return { ok: true, action: "update", closed: [], opened: null, updated, stack: this.state.stack, cards: "", paths: "", deliveries: [] };
     }
 
-    if (input.action === "close" && !this.state.stack.length) {
-      return err("There is no open intent to close.");
-    }
-
-    // Pre-validate open / shift fields before mutating the stack so failures are atomic.
-    let popCount = 0;
-    if (input.action === "close" || input.action === "shift") {
-      if (this.state.stack.length) {
-        popCount = input.all ? this.state.stack.length : Math.min(this.state.stack.length, Math.max(1, Math.floor(input.count ?? 1)));
-      }
-    }
-    const remainingAfterPop = this.state.stack.slice(0, this.state.stack.length - popCount);
-
-    let cleanLbl = "";
-    let cleanReason = "";
-    let cleanDone = "";
-    let cleanGiveUp = "";
-    if (input.action === "open" || input.action === "shift") {
-      cleanLbl = this.cleanLabel(input.label ?? "");
-      cleanReason = sanitize(input.reason ?? "").trim();
-      cleanDone = sanitize(input.done ?? "").trim();
-      cleanGiveUp = sanitize(input.giveUp ?? "").trim();
-      if (!cleanLbl) return err(`${input.action} requires a non-empty label (≤12 words).`);
-      if (!cleanDone) return err(`${input.action} requires a non-empty done condition.`);
-      if (remainingAfterPop.length >= this.cfg.janus.maxDepth) {
-        return err(`Intent stack is at maxDepth (${this.cfg.janus.maxDepth}). Close or shift an intent before opening another.`);
-      }
-      const dup = await this.findDuplicateOpen(cleanLbl, remainingAfterPop, opts.signal);
-      if (dup) return err(`"${cleanLbl}" duplicates the open intent "${dup.label}".`);
-    }
-
+    const { opening, closing } = plan;
     // 1. Apply closures (innermost first)
     const closedNow: Array<{ intent: Intent; outcome: IntentOutcome }> = [];
-    if (popCount > 0) {
+    if (closing.length) {
       const outcome: IntentOutcome = (input.action === "close" || input.action === "shift" ? input.outcome : undefined) ?? "success";
-      const toClose = this.state.stack.slice(this.state.stack.length - popCount).reverse();
       const priorIdx = priorLeaf ? (this.index.get(priorLeaf) ?? -1) : -1;
-      for (const cur of toClose) {
+      for (const cur of closing) {
         this.pendingStarts.delete(cur.id);
         const startIdx = cur.guidanceEntryId ? (this.index.get(cur.guidanceEntryId) ?? -1) : -1;
         const closeLeaf = priorIdx >= 0 && (startIdx < 0 || priorIdx >= startIdx) ? priorLeaf : (this.entries.at(-1)?.id ?? "");
         const closed: Intent = { ...cur, status: outcome, closedEntryId: closeLeaf };
-        const level = this.state.stack.findIndex((i) => i.id === cur.id) + 1;
+        const level = this.state.activeStack.length;
         this.emit({ type: "realctx2.intent", intent: closed });
         closedNow.push({ intent: closed, outcome });
+        if (cur.queued) continue; // No transcript region to fold or climb back from.
         // Falling back: the level its consolidation lands in has to become stable again.
         this.state.stats.frontier = Math.max(0, Math.min(this.state.stats.frontier ?? 0, level - 2));
         this.state.stats.lastClimbRound = this.round;
         this.statsDirty = true;
       }
-      this.queuePrecip(closedNow, false);
+      this.queuePrecip(closedNow.filter((c) => !c.intent.queued), false);
     }
 
-    // 2. Apply open (for `open` and `shift`)
-    let opened: Intent | null = null;
-    let cards = "";
-    let paths = "";
-    const deliveries: PendingDelivery[] = [];
-    if (input.action === "open" || input.action === "shift") {
-      const parentId = this.state.innermost()?.id ?? null;
-      const intent: Intent = {
-        id: randomId8(),
-        parentId,
-        label: cleanLbl,
-        reason: cleanReason,
-        success: cleanDone,
-        failure: cleanGiveUp,
-        guidanceEntryId: openStartId ?? "",
-        openedRound: this.round,
-        status: "open",
-      };
-      if (!openStartId) this.pendingStarts.set(intent.id, { afterId: priorLeaf, skipUser: false });
-      if (parentId === null) {
+    // 2. Commit the whole batch. Only the current item gets an anchor and proactive retrieval.
+    const opened = opening[0] ?? null;
+    if (opened) {
+      opened.guidanceEntryId = openStartId ?? "";
+      if (!openStartId) this.pendingStarts.set(opened.id, { afterId: priorLeaf, skipUser: false });
+      if (opened.parentId === null) {
         this.state.stats.frontier = 0;
         this.statsDirty = true;
       }
-      this.emit({ type: "realctx2.intent", intent: { ...intent } });
-      opened = intent;
+      for (const intent of opening) this.emit({ type: "realctx2.intent", intent: { ...intent } });
+    }
+    this.stackVersion++;
+    this.cancelDriftCheck();
+
+    let cards = "";
+    let paths = "";
+    const deliveries: PendingDelivery[] = [];
+    if (opened) {
+      const intent = opened;
+      const parentId = intent.parentId;
       let shown: Shown[] = [];
       let pathShown: Shown[] = [];
       if (this.memory) {
@@ -743,11 +699,11 @@ export class ContextEngine {
           const pro = await this.proactiveCards(intent, parentLabel, opts.signal, this.cfg.janus.lateWaitMs);
           cards = pro?.text ?? "";
           shown = pro?.cards ?? [];
-          const mentioned = this.memory.paths.resolveMentions(extractPathTokens(`${intent.label} ${intent.reason} ${intent.success}`));
+          const mentioned = this.memory.projects.mentions(extractPathTokens(`${intent.label} ${intent.reason} ${intent.success}`));
           const recent = this.recentPaths(2);
           const allPaths = [...new Set([...mentioned, ...recent])].slice(0, 4);
           if (allPaths.length) {
-            const block = this.memory.delivery.block(
+            const block = this.memory.projects.block(
               { action: "read", paths: allPaths },
               { visible: (id) => this.isVisible(id) || shown.some((s) => s.ref.node.id === id), turnTokensLeft: Math.max(0, this.cfg.paths.perTurnTokens - this.turnPathTokens) },
             );
@@ -762,15 +718,13 @@ export class ContextEngine {
         }
       }
       for (const s of shown) {
-        deliveries.push({ id: `m:${s.ref.node.id}`, kind: "card", channel: "proactive", nodeIds: [s.ref.node.id], scope: s.ref.scope, text: s.full ? s.ref.node.text : s.ref.node.title, signature: s.ref.node.signature, full: s.full });
+        deliveries.push({ id: `m:${s.ref.node.id}`, kind: "card", channel: "proactive", nodeIds: [s.ref.node.id], scope: s.ref.scope, projectRoot: s.ref.projectRoot, text: s.full ? s.ref.node.text : s.ref.node.title, signature: s.ref.node.signature, full: s.full });
       }
       for (const s of pathShown) {
-        deliveries.push({ id: `m:${s.ref.node.id}`, kind: "card", channel: "path", nodeIds: [s.ref.node.id], scope: s.ref.scope, text: s.full ? s.ref.node.text : s.ref.node.title, signature: s.ref.node.signature, full: s.full });
+        deliveries.push({ id: `m:${s.ref.node.id}`, kind: "card", channel: "path", nodeIds: [s.ref.node.id], scope: s.ref.scope, projectRoot: s.ref.projectRoot, text: s.full ? s.ref.node.text : s.ref.node.title, signature: s.ref.node.signature, full: s.full });
       }
     }
 
-    this.stackVersion++;
-    this.cancelDriftCheck();
     const innermost = this.state.innermost();
     if (innermost) this.lastReminderRound.set(innermost.id, this.round);
     else this.lastEmptyReminderRound = this.round;
@@ -829,7 +783,7 @@ export class ContextEngine {
       const fresh = (late.result?.cards ?? []).filter((c) => !this.isVisible(c.ref.node.id));
       if (!fresh.length) continue;
       const captionIds = new Set(fresh.filter((c) => !c.full).map((c) => c.ref.node.id));
-      const rendered = renderCards(fresh.map((c) => c.ref), this.memory.graph, this.memory.paths, { budgetTokens: this.cfg.memory.proactive.maxTokens, captionIds });
+      const rendered = renderCards(fresh.map((c) => c.ref), this.memory.graph, this.memory.paths, { budgetTokens: this.cfg.memory.proactive.maxTokens, projects: this.memory.projects, captionIds });
       if (!rendered.shown.length) continue;
       const key = randomId8();
       this.deliverShown(rendered.shown, "proactive", { guidanceKey: key });
@@ -887,9 +841,9 @@ export class ContextEngine {
     let mention = "";
     let mentionShown: Shown[] = [];
     if (this.memory && text) {
-      const paths = this.memory.paths.resolveMentions(extractPathTokens(text)).slice(0, 3);
+      const paths = this.memory.projects.mentions(extractPathTokens(text)).slice(0, 3);
       if (paths.length) {
-        const block = this.memory.delivery.block({ action: "read", paths }, { visible: (id) => this.isVisible(id), turnTokensLeft: this.cfg.paths.perTurnTokens });
+        const block = this.memory.projects.block({ action: "read", paths }, { visible: (id) => this.isVisible(id), turnTokensLeft: this.cfg.paths.perTurnTokens });
         if (block) {
           mention = block.text;
           mentionShown = block.shown;
@@ -938,11 +892,11 @@ export class ContextEngine {
     }
     if (!this.memory || !call.event || call.own) return null;
     this.enrich(call.event);
-    const decision = this.memory.delivery.gate(call.event, this.gateContext());
+    const decision = this.memory.projects.gate(call.event, this.gateContext());
     if (!decision) return null;
     for (const ref of decision.refs) {
       this.gatedThisTurn.add(ref.node.id);
-      this.deliver({ id: `m:${ref.node.id}`, kind: "card", channel: "gate", nodeIds: [ref.node.id], scope: ref.scope, text: ref.node.text, signature: ref.node.signature, full: true }, { toolCallId: call.toolCallId, subagent: call.subagent });
+      this.deliver({ id: `m:${ref.node.id}`, kind: "card", channel: "gate", nodeIds: [ref.node.id], scope: ref.scope, projectRoot: ref.projectRoot, text: ref.node.text, signature: ref.node.signature, full: true }, { toolCallId: call.toolCallId, subagent: call.subagent });
     }
     this.telemetry?.event("gate.block", { memories: decision.refs.length });
     return { block: decision.reason };
@@ -969,11 +923,15 @@ export class ContextEngine {
       if (!res.isError) {
         try {
           // moves and deletions confirmed by a successful command; fresh hashes for written files
-          if (ev.action === "command" && ev.effects) mem.paths.applyEffects(ev.effects);
-          if (ev.action === "edit") for (const p of ev.paths) mem.paths.noteWrite(p);
-          if (ev.action === "command" && ev.effects) for (const abs of ev.effects.writes) {
-            const rel = mem.paths.rel(abs);
-            if (rel) mem.paths.noteWrite(rel);
+          for (const [owner, event] of mem.projects.events(ev)) {
+            if (event.action === "edit") for (const p of event.paths) owner.paths.noteWrite(p);
+            if (event.action === "command" && event.effects) {
+              owner.paths.applyEffects(event.effects);
+              for (const abs of event.effects.writes) {
+                const dest = mem.projects.path(abs);
+                if (dest?.memory === owner && dest.rel) owner.paths.noteWrite(dest.rel);
+              }
+            }
           }
         } catch (e) {
           this.telemetry?.event("paths.track_failed", { error: errMsg(e) });
@@ -983,7 +941,7 @@ export class ContextEngine {
       // Rules are collected for every directory from the root down to the path, so moving the
       // focus into a new subtree brings that subtree's rules with the first result from it.
       if (!res.nested) {
-        const found = mem.delivery.block(ev, { visible: (id) => this.isVisible(id), turnTokensLeft: Math.max(0, this.cfg.paths.perTurnTokens - this.turnPathTokens) });
+        const found = mem.projects.block(ev, { visible: (id) => this.isVisible(id), turnTokensLeft: Math.max(0, this.cfg.paths.perTurnTokens - this.turnPathTokens) });
         if (found) {
           this.turnPathTokens += found.tokens;
           this.deliverShown(found.shown, "path", where);
@@ -1030,7 +988,7 @@ export class ContextEngine {
   onUserBash(event: PathEvent, ok: boolean): void {
     if (!this.memory || !ok || !event.effects) return;
     try {
-      this.memory.paths.applyEffects(event.effects);
+      for (const [owner] of this.memory.projects.events(event)) owner.paths.applyEffects(event.effects);
     } catch {
       // tracking is best effort
     }
@@ -1214,11 +1172,11 @@ export class ContextEngine {
     const first = this.entries[to];
     if (!first) return null;
     const carry = this.palim.carried(from, to);
-    const out = await this.consolidator.ripple({ text: renderForAux(this.entries, from, to, Math.floor(this.window() * 0.5)), carry, telos: this.state.stack.map((i) => i.label), instructions: opts.instructions, pressure: true }, opts.signal);
+    const out = await this.consolidator.ripple({ text: renderForAux(this.entries, from, to, Math.floor(this.window() * 0.5)), carry, telos: this.state.activeStack.map((i) => i.label), instructions: opts.instructions, pressure: true }, opts.signal);
     if (!out) return null;
     const id = this.consolidator.newId(this.state);
     const text = renderPalim(id, out.narrative, out.knowledge, "compaction");
-    const plan = planReplace(this.entries, this.state, from, to, { id, kind: "compaction", text, telos: this.state.stack.map((i) => i.label), model: this.adapter.modelName(), now: this.now(), knowledge: out.knowledge, shadow: true });
+    const plan = planReplace(this.entries, this.state, from, to, { id, kind: "compaction", text, telos: this.state.activeStack.map((i) => i.label), model: this.adapter.modelName(), now: this.now(), knowledge: out.knowledge, shadow: true });
     if (!plan) return null;
     const record: ConsolidationRecord = { ...plan.record, shadow: undefined };
     // open intents whose guidance sits in the compacted part stay visible through the summary
@@ -1226,7 +1184,7 @@ export class ContextEngine {
       const at = i.guidanceEntryId ? this.index.get(i.guidanceEntryId) : undefined;
       return at === undefined || at < to;
     });
-    const purposes = cut.length ? `\n[intent] My open purposes, outermost first:\n${cut.map((i, d) => `${"  ".repeat(d)}- "${i.label}". Done when: ${i.success} Give up when: ${i.failure}`).join("\n")}` : "";
+    const purposes = cut.length ? `\n${renderOpenPurposes(cut)}` : "";
     return { summary: text + purposes, firstKeptEntryId: first.id, tokensBefore: opts.tokensBefore ?? plan.record.tokensBefore, record };
   }
 
@@ -1242,6 +1200,32 @@ export class ContextEngine {
     this.palim.jobs.clear();
     this.appliedNow = [];
     return this.take();
+  }
+
+  /** Drain dependent shadow jobs before the harness discards their evidence.
+   * On timeout the caller can still publish any completed prefix synchronously. */
+  async finishShadow(signal: AbortSignal): Promise<void> {
+    if (this.level !== 0 || !this.contextEnabled() || this.light) return;
+    await this.refresh();
+    while (!signal.aborted && this.precipJobs.length) {
+      this.startPrecipJobs(true, signal);
+      const jobs = this.precipJobs.flatMap((j) => j.promise ? [j.promise] : []);
+      if (!jobs.length) break;
+      await Promise.allSettled(jobs);
+      if (signal.aborted) return;
+      this.commitReady();
+    }
+    if (!signal.aborted) await this.settleBackground();
+  }
+
+  publishShadow(): CommitBatch {
+    if (this.level !== 0) return emptyBatch();
+    this.commitReady();
+    return this.take();
+  }
+
+  get intentVersion(): number {
+    return this.stackVersion;
   }
 
   /** Append-only harnesses: the consolidated state to inject after the harness compacted (§4.6.3). */

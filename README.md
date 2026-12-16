@@ -6,12 +6,12 @@ Context and memory management for agent harnesses, implemented from
 - **Context engine**: lets the main model track its active purpose stack (`intent`) with debounced, nonblocking drift checks (Janus), replaces finished work with a
   first-person memory (Precip), folds stable prefixes and relieves window pressure (Palim), and
   records which delivered memories were used.
-- **Long-term memory**: a graph in three scopes (global, project-personal, project-shared) stored
+- **Long-term memory**: two local scopes (`global` and `project`) stored
   as Loro CRDT documents, with strength decay, forgetting, path-anchored rules, instruction-file
   ingest and background evolution.
 - **Three harnesses, one store**: a pi extension (full fidelity: persisted context edits), a
   Claude Code plugin (append-only: consolidation takes effect at Claude Code's own compaction), and
-  an Antigravity (`agy`) plugin (memory-only: shared CRDT stores, path-anchored rules, pre-edit
+  an Antigravity (`agy`) plugin (memory-only: local CRDT stores, path-anchored rules, pre-edit
   gates, instruction ingest, and memory tools over MCP).
 
 ## Requirements
@@ -19,8 +19,8 @@ Context and memory management for agent harnesses, implemented from
 - Node 22.18 or newer, or Bun. Built and tested against pi 1.10, Claude Code 2.1, and Antigravity
   (`agy`) 1.5. (Node 22.5 is enough for `node:sqlite`; running from source without a build needs
   Node's type stripping, which is on by default from 22.18 and behind a flag from 22.6.)
-- git, for the shared scope and path tracking. Projects outside git get the global scope and
-  `stat`-based path tracking.
+- Git for repository discovery and rename tracking. Outside Git, a working directory is its
+  own project (except home and filesystem roots), with filesystem-based path tracking.
 
 ## Build and test
 
@@ -39,7 +39,7 @@ worker test runs the built `bin/realctx2-worker.js` and skips itself when `dist/
 
 ## Install
 
-**pi.** Install globally, so the global and personal stores are reachable in every project:
+**pi.** Install globally, so your local stores are reachable in every project:
 
 ```bash
 pi install https://github.com/WtzLAS/realctx2      # or git:github.com/WtzLAS/realctx2@<ref>
@@ -92,8 +92,8 @@ are available through the bundled `realctx2` skill (`/realctx2 <command>`).
 
 ## Configuration
 
-The global file is `~/.pi/agent/realctx2/config.json` (`REALCTX2_HOME` moves the directory). A
-trusted project may tighten a short allow-list of keys in `<repo>/.pi/realctx2/config.json`.
+The global file is `~/.pi/agents/realctx2/config.json` (`REALCTX2_HOME` moves the directory). A
+trusted project may tighten a short allow-list of keys in `projects/<key>/config.json` under that directory.
 Every key and default is in [`src/core/config.ts`](src/core/config.ts) and §9.4 of the design.
 
 realctx2 uses three outside resources. Each one is optional:
@@ -123,8 +123,68 @@ realctx2 uses three outside resources. Each one is optional:
 - **Commands** (§10): `/realctx2 <command>` in pi, `/realctx2:<command>` in Claude Code. Run
   `/realctx2` (pi) or `/realctx2:realctx2` (Claude Code) for the list. `status` and `doctor` are
   the places to start.
-- **Stores**: `~/.pi/agent/realctx2/` for the global and personal scopes, caches, logs and
-  queues; `<repo>/.pi/realctx2/` for the shared scope, which is committed with the code.
+- **Stores**: `~/.pi/agents/realctx2/global/` and `~/.pi/agents/realctx2/projects/<key>/`.
+  Nothing is published to Git. A local store doesn't mean offline operation: the configured
+  harness and model providers may receive relevant memory text.
+
+### Working across projects
+
+A trusted session can search memory from all known local projects. Each root has its own
+path registry and rules. Results from other projects name their root. The agent can:
+
+- `search({query: "release signing", in: ["memory"]})` across roots, or add
+  `project_root: "."` (current project) or an absolute project root to narrow the search.
+  Turn search stays in the current project. `recall` and `inspect` also accept `project_root`
+  to disambiguate a memory ID.
+- `remember({text: "Run schema checks", paths: ["/work/api/db/schema.ts"]})` to route
+  a write by file path. A single write cannot span two roots. Use `project_root` for
+  an explicit destination, including notes without anchors.
+- `remember({text: "Combined release checklist …", merge_from: ["m:abcd1234", "m:abcd5678"]})`
+  to save a synthesis with evidence from existing memories. This is non-destructive:
+  original memories stay in place. Triggers and file anchors are not copied between roots.
+
+Use `/realctx2 status` to list other known roots. The `search`, `inspect` and `remember`
+commands accept `--project-root <dir>`; `remember` also accepts `--merge-from m:abcd1234,m:abcd5678`.
+
+Relevant facts may surface when an intent starts. File-specific rules and pre-edit gates
+run against the owning root. Background maintenance covers known trusted projects; it does
+not scan your disk for repositories. An untrusted session cannot access other roots.
+
+### Upgrading from personal and shared stores
+
+The default home moves from `~/.pi/agent/realctx2` to `~/.pi/agents/realctx2`. Explicit
+`REALCTX2_HOME` or `PI_CODING_AGENT_DIR` overrides still apply. The old `share` and `git` commands
+are retired. Close older sessions before
+upgrading so an old writer cannot recreate a checkout store.
+
+On opening a trusted project, realctx2 adopts its local personal store and imports
+`<root>/.pi/realctx2/` into it. The detached worker also visits other known trusted roots.
+It backs up legacy files under `backups/legacy/`, verifies the local import on disk, and
+then removes only the verified legacy files. The checkout may show **unstaged deletions**;
+nothing is automatically staged or committed. A restored copy of the same store is not
+imported twice. Unknown files, links, conflicts, corrupt data and unresolved Git LFS
+pointers defer cleanup. Run `/realctx2 doctor` in that project, resolve the issue and reopen it.
+Backups and Git history may still contain old text even after a local purge.
+
+### Using the intent stack as a to-do list
+
+The agent can open several intents in one call. List them in the order to work on them:
+
+```json
+{
+  "action": "open",
+  "intents": [
+    { "label": "Reproduce the login bug", "done": "A regression test fails" },
+    { "label": "Fix login", "done": "The regression test passes" },
+    { "label": "Verify the release", "done": "The full suite passes" }
+  ]
+}
+```
+
+The first item starts immediately. Each `{"action":"close"}` finishes the current item and starts
+the next. After the last item, the stack returns to the enclosing goal, if any. `stack` and `status`
+show the queue. Each item takes one slot in `janus.maxDepth` (default 6); if any item is invalid,
+duplicates another open purpose, or won't fit, nothing is opened.
 
 ## Source layout
 
@@ -139,7 +199,7 @@ realctx2 uses three outside resources. Each one is optional:
 | `src/adapters/pi/` | The pi extension (L2) |
 | `src/adapters/claude-code/` | The Claude Code engine host: MCP server, hook socket, transcript reader, `claude -p` aux runner |
 | `src/adapters/agy/` | The Antigravity (`agy`) memory-only engine host: MCP server, hook adapter, `transcript.jsonl` reader, `agy -p` aux runner |
-| `src/worker/` | The model-free worker, started at session end and by the optional git hooks |
+| `src/worker/` | The model-free worker, started at session end |
 | `realctx2-claude/` | The Claude Code plugin: manifest, `.mcp.json`, hooks, generated skills, hook client |
 | `realctx2-agy/` | The Antigravity (`agy`) memory-only plugin: `plugin.json`, `mcp_config.json`, `hooks.json`, generated skill, hook & MCP launchers |
 
@@ -164,10 +224,10 @@ and Windows.
 
 | Variable | Effect |
 |---|---|
-| `REALCTX2_HOME` | Store directory (default `~/.pi/agent/realctx2`) |
+| `REALCTX2_HOME` | Store directory (default `~/.pi/agents/realctx2`) |
 | `REALCTX2_DISABLE=1` | The pi extension does nothing |
 | `REALCTX2_NO_WORKER=1` | No detached worker at session end |
-| `REALCTX2_UNTRUSTED=1` | Claude Code: do not load the shared store or project config |
+| `REALCTX2_UNTRUSTED=1` | Claude Code: disable cross-project access, legacy checkout migration and project config |
 | `REALCTX2_PACKAGE` | Claude Code: where the realctx2 package is, if the plugin directory was copied elsewhere |
 | `REALCTX2_PACKAGE_SOURCE` | Claude Code: the `.tar.gz` (URL or file) that the plugin's first-run install unpacks, instead of the GitHub tarball |
 | `REALCTX2_CHILD=1` | Set by realctx2 on processes it starts: hooks do nothing, the MCP server runs in aux mode |

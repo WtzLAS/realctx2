@@ -2,8 +2,8 @@
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, parse, resolve } from "node:path";
-import { readJson, writeJson } from "../util/fs.ts";
+import { isAbsolute, join, parse, resolve } from "node:path";
+import { listFiles, readJson, writeJson } from "../util/fs.ts";
 import { Git } from "../util/git.ts";
 import { sha256 } from "../util/text.ts";
 import { Layout } from "./config.ts";
@@ -15,7 +15,7 @@ export interface ProjectInfo {
   git: Git | null;
   /** Null outside any project: only the Global scope is visible then. */
   projectKey: string | null;
-  sharedDir: string | null;
+  legacyDir: string | null;
   inGit: boolean;
 }
 
@@ -27,36 +27,38 @@ function real(p: string): string {
   }
 }
 
-/**
- * Project key (§6.1):
- * 1. `projectId` from `<repo>/.pi/realctx2/store.json` when present;
- * 2. in a git repo, sha256("git-root:" + sorted root commit hashes) — stable across clones,
- *    forks and worktrees;
- * 3. otherwise sha256("path:" + realpath(cwd)).
- */
-export function resolveProject(cwd: string, configDirName = ".pi"): ProjectInfo {
+export interface KnownProject { key: string; root: string; trusted: boolean }
+
+/** Local store metadata is the project registry. Never take a destination key
+ * or a different checkout's root from a file shipped by a repository. */
+export function knownProjects(layout: Layout): KnownProject[] {
+  const roots: KnownProject[] = [];
+  for (const key of listFiles(join(layout.home, "projects"))) {
+    if (!/^[\w-]{8,64}$/.test(key)) continue;
+    const meta = readJson<{ repoRootHint?: unknown; trusted?: boolean } | null>(join(layout.projectDir(key), "store.json"), null);
+    if (typeof meta?.repoRootHint === "string" && isAbsolute(meta.repoRootHint)) roots.push({ key, root: meta.repoRootHint, trusted: meta.trusted !== false });
+  }
+  return roots.sort((a, b) => b.root.length - a.root.length);
+}
+
+export function resolveProject(cwd: string, layout?: Layout): ProjectInfo {
   const dir = real(cwd);
   const git = new Git(dir);
-  const repoRoot = git.root();
-  if (repoRoot) {
-    const root = real(repoRoot);
-    const sharedDir = Layout.sharedDir(root, configDirName);
-    const stored = readJson<{ projectId?: unknown }>(join(sharedDir, "store.json"), {});
-    let key: string;
-    if (typeof stored.projectId === "string" && /^[\w-]{8,64}$/.test(stored.projectId)) key = stored.projectId;
-    else {
-      const roots = git.rootCommits();
-      key = roots.length ? sha256(`git-root:${roots.join(",")}`).slice(0, 24) : sha256(`path:${root}`).slice(0, 24);
-    }
-    return { cwd: dir, root, git, projectKey: key, sharedDir, inGit: true };
+  const repo = git.root();
+  if (!repo && (dir === real(homedir()) || dir === parse(dir).root)) {
+    return { cwd: dir, root: null, git: null, projectKey: null, legacyDir: null, inGit: false };
   }
-  // Outside git, a directory counts as a project unless it is the home directory or a filesystem root.
-  const home = real(homedir());
-  if (dir === home || dir === parse(dir).root) return { cwd: dir, root: null, git: null, projectKey: null, sharedDir: null, inGit: false };
-  const sharedDir = Layout.sharedDir(dir, configDirName);
-  const stored = readJson<{ projectId?: unknown }>(join(sharedDir, "store.json"), {});
-  const key = typeof stored.projectId === "string" && /^[\w-]{8,64}$/.test(stored.projectId) ? stored.projectId : sha256(`path:${dir}`).slice(0, 24);
-  return { cwd: dir, root: dir, git: null, projectKey: key, sharedDir, inGit: false };
+  const root = repo ? real(repo) : dir;
+  // Preserve old personal store IDs after removing the checkout's store.json.
+  const known = layout && knownProjects(layout).find((p) => p.root === root);
+  const key = known?.key ?? sha256(`path:${root}`).slice(0, 24);
+  return { cwd: dir, root, git: repo ? git : null, projectKey: key, legacyDir: Layout.legacyDir(root), inGit: !!repo };
+}
+
+export function projectConfigDir(layout: Layout, p: ProjectInfo): string | null {
+  if (!p.projectKey) return null;
+  const local = layout.projectDir(p.projectKey);
+  return listFiles(local).includes("config.json") ? local : p.legacyDir;
 }
 
 /** This machine's id (`machine.json`), created on first use. It maps to Loro PeerIDs in `meta.peers`. */

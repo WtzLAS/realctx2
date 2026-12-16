@@ -281,7 +281,7 @@ export class ClaudeServer {
         s.adapter.notices.push("realctx2 turned off Claude Code's auto memory, so the two memory systems do not compete. /realctx2:uninstall restores the setting.");
       }
       if (mem && host.project.root) {
-        // teammates who pull after someone else ran ingest do not double-load files that reappear
+        // avoid double-loading ingested files that reappear
         if (host.cfg.instructions.ignoreAfterIngest) syncClaudeMdExcludes(this.layout, host.project.root, mem.instructions.excludePatterns());
         // a project's first session: its auto-memory notes are imported during idle time
         if (source === "startup" && host.cfg.claudeCode.importAutoMemory && host.project.projectKey) {
@@ -506,7 +506,7 @@ export class ClaudeServer {
     const engine = host.engine;
     const mem = host.memory;
     const sub = !!input.agent_id;
-    const rel = (p: string, cwd?: string) => mem?.paths.rel(p, cwd) ?? null;
+    const rel = (p: string, cwd?: string) => mem?.projects.eventPath(p, cwd) ?? null;
 
     switch (event) {
       case "SessionStart": {
@@ -520,7 +520,7 @@ export class ClaudeServer {
         }
         // this is where consolidation takes effect in Claude Code (§4.6.3)
         if (source !== "compact") return null;
-        const key = `${s.id}:${s.prompts}:${engine.state.records.size}`;
+        const key = `${s.id}:${s.prompts}:${engine.state.records.size}:${engine.intentVersion}`;
         if (s.injection?.key !== key) {
           const budgetChars = (INJECTION_PARTS - 1) * CONTEXT_CAP;
           const text = clipTokens(engine.reinjection(), Math.min(host.cfg.context.reinjectTokens, Math.floor(budgetChars / 4)));
@@ -617,15 +617,23 @@ export class ClaudeServer {
 
       case "PreCompact": {
         // finish pending shadow consolidations, so the injection after compaction is complete
-        await raceTimeout(engine.onIdle().then(() => engine.settleBackground()), 20_000).catch(() => undefined);
+        const stop = new AbortController();
+        try {
+          await raceTimeout(engine.finishShadow(stop.signal), 20_000);
+        } finally {
+          stop.abort();
+          await adapter.commit(engine.publishShadow());
+          s.injection = null;
+        }
         return null;
       }
 
       case "FileChanged": {
         const r = input.file_path ? rel(input.file_path) : null;
         if (mem && r !== null) {
-          if (input.event === "unlink") mem.paths.markAbsent(r);
-          else mem.paths.noteWrite(r);
+          const dest = mem.projects.path(input.file_path!);
+          if (dest && input.event === "unlink") dest.memory.paths.markAbsent(dest.rel);
+          else if (dest) dest.memory.paths.noteWrite(dest.rel);
         }
         return { hookSpecificOutput: { hookEventName: event, watchPaths: this.watchPaths(s) } };
       }

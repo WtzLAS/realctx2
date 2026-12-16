@@ -18,6 +18,7 @@ import { MemoryGraph } from "./graph.ts";
 import { Instructions } from "./instructions.ts";
 import { Lifecycle } from "./lifecycle.ts";
 import { PathTracker, type ReconcileReport } from "./paths.ts";
+import { ProjectDirectory } from "./projects.ts";
 import { EvolutionLog, Policy } from "./policy.ts";
 import { Retriever, ThoroughSearch } from "./retrieve.ts";
 import { Reverifier, type ReverifyReport, ReviewQueue } from "./reverify.ts";
@@ -41,6 +42,9 @@ export interface RuntimeOptions {
   readOnly?: boolean;
   random?: () => number;
   project?: ProjectInfo;
+  /** A peer owns only its own project document. No nested discovery or session index. */
+  projectOnly?: boolean;
+  similarity?: Similarity;
 }
 
 export interface SessionEntry {
@@ -79,6 +83,7 @@ export class MemoryRuntime implements MemoryServices {
   readonly cfg: Config;
   readonly layout: Layout;
   readonly project: ProjectInfo;
+  readonly projects: ProjectDirectory;
   readonly graph: MemoryGraph;
   readonly sim: Similarity;
   readonly paths: PathTracker;
@@ -123,14 +128,19 @@ export class MemoryRuntime implements MemoryServices {
     this.aux = o.aux;
     this.sessionId = o.sessionId;
     this.harness = o.harness;
-    this.project = o.project ?? resolveProject(o.cwd);
+    this.project = o.project ?? resolveProject(o.cwd, o.layout);
     this.lastPeriodicFlush = this.clock().getTime();
     this.actorId = machineActorId(o.layout);
-    this.graph = MemoryGraph.open({ layout: o.layout, cfg: o.cfg, project: this.project, trusted: o.trusted, actorId: this.actorId, clock: this.clock, telemetry: o.telemetry, readOnly: o.readOnly });
-    this.sim = new Similarity({ cfg: o.cfg, layout: o.layout, late: o.late ?? null, dense: o.dense ?? null, telemetry: o.telemetry, clock: this.clock, random: o.random });
+    this.graph = MemoryGraph.open({ layout: o.layout, cfg: o.cfg, project: this.project, trusted: o.trusted, actorId: this.actorId, clock: this.clock, telemetry: o.telemetry, readOnly: o.readOnly, projectOnly: o.projectOnly });
+    this.sim = o.similarity ?? new Similarity({ cfg: o.cfg, layout: o.layout, late: o.late ?? null, dense: o.dense ?? null, telemetry: o.telemetry, clock: this.clock, random: o.random });
     this.paths = new PathTracker(this.graph);
+    this.projects = new ProjectDirectory(this, o.trusted && !o.projectOnly, ({ key, root }) => new MemoryRuntime({
+      ...o, cwd: root, sessionId: undefined, projectOnly: true, similarity: this.sim,
+      // A lookup must not execute Git or migrate files in another working tree.
+      project: { root, cwd: root, projectKey: key, inGit: false, git: null, legacyDir: null },
+    }));
     let turns: TurnIndex | null = null;
-    if (this.project.projectKey && o.cfg.privacy.indexSessions !== "off") {
+    if (!o.projectOnly && this.project.projectKey && o.cfg.privacy.indexSessions !== "off") {
       try {
         turns = new TurnIndex(o.layout.turnIndexFile(this.project.projectKey), { fdeDims: o.cfg.index.lateInteraction.fdeDims, fdeQuant: o.cfg.index.lateInteraction.fdeQuant });
       } catch (e) {
@@ -149,7 +159,7 @@ export class MemoryRuntime implements MemoryServices {
     this.reverifier = new Reverifier(this, { writer: this.writer, lifecycle: this.lifecycle, review: this.review });
     this.caches = new QueryCaches(o.layout.globalDir, this.project.projectKey ? o.layout.projectDir(this.project.projectKey) : null);
     this.evoLog = new EvolutionLog(o.layout.evolutionDir);
-    this.policy = o.cfg.evolution.policy === "mlp" ? new Policy(o.layout.evolutionDir, FEATURE_DIM, o.random) : null;
+    this.policy = !o.projectOnly && o.cfg.evolution.policy === "mlp" ? new Policy(o.layout.evolutionDir, FEATURE_DIM, o.random) : null;
     this.evolution = new Evolution(this, { retriever: this.retriever, writer: this.writer, lifecycle: this.lifecycle, caches: this.caches, log: this.evoLog, policy: this.policy, random: o.random });
   }
 
@@ -287,6 +297,7 @@ export class MemoryRuntime implements MemoryServices {
    * holds: such a scope stays due and is retried at the next commit point.
    */
   flushIfDue(): number {
+    this.projects.flush();
     const every = this.cfg.storage.flushMinutes * 60_000;
     if (!(every > 0)) return 0;
     const now = this.clock().getTime();
@@ -342,9 +353,29 @@ export class MemoryRuntime implements MemoryServices {
         maintainJobs.push(job);
       }
     }
+    await this.qualityPasses(report, opts);
+    if (!aborted() && (!opts.scopes || opts.scopes.includes("project"))) {
+      this.projects.refresh();
+      for (const other of this.projects.others()) {
+        if (aborted()) break;
+        // No repository tools, import jobs or re-verification in the wrong cwd.
+        await step("project-quality", async () => {
+          other.graph.refresh();
+          await other.qualityPasses(report, { ...opts, scopes: ["project"] });
+          other.graph.flush({ wait: false, keepPurges: true });
+        });
+      }
+    }
+    if (!aborted()) for (const job of maintainJobs) this.dequeue(job);
+    if (aborted()) report.stopped = "aborted";
+    this.lastIdle = report;
+    return report;
+  }
+
+  private async qualityPasses(report: IdleReport, opts: { signal?: AbortSignal; force?: boolean; scopes?: ScopeName[] }): Promise<void> {
     // one scope at a time; a scope another process is maintaining is skipped (one worker per scope)
     for (const scope of opts.scopes ?? this.graph.visible()) {
-      if (aborted()) break;
+      if (opts.signal?.aborted) break;
       if (!this.graph.writable(scope)) continue;
       const storeId = this.graph.handle(scope).store.storeId;
       const lock = tryLock(this.layout.lockFile(`maintain-${storeId}`), 30 * 60_000);
@@ -353,7 +384,7 @@ export class MemoryRuntime implements MemoryServices {
         const due = opts.force || this.maintenanceDue(scope);
         if (!due) continue;
         this.accounting.flush(this.graph, this.cfg);
-        const pass = await step(`pass-${scope}`, () => this.evolution.pass(scope, { signal: opts.signal }));
+        const pass = await this.evolution.pass(scope, { signal: opts.signal });
         if (pass) {
           report.passes.push(pass);
           if (!pass.stopped) {
@@ -364,14 +395,12 @@ export class MemoryRuntime implements MemoryServices {
             this.maintainBackoffUntil.set(scope, this.clock().getTime() + 15 * 60_000);
           }
         }
+      } catch (e) {
+        this.telemetry?.event("idle.step_failed", { step: `pass-${scope}`, error: errMsg(e) });
       } finally {
         lock.release();
       }
     }
-    if (!aborted()) for (const job of maintainJobs) this.dequeue(job);
-    if (aborted()) report.stopped = "aborted";
-    this.lastIdle = report;
-    return report;
   }
 
   private maintenanceDue(scope: ScopeName): boolean {
@@ -428,11 +457,12 @@ export class MemoryRuntime implements MemoryServices {
 
   /**
    * Session end (§4.2): flush the per-session counter aggregates, then write pending changes as
-   * update files — shared ones included, without review.
+   * local update files.
    */
   shutdown(opts: { requests?: number } = {}): void {
     if (this.closed) return;
     this.closed = true;
+    this.projects.close();
     try {
       this.accounting.flush(this.graph, this.cfg);
     } catch (e) {

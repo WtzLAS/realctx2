@@ -21,9 +21,9 @@ class FakeModel implements ReviewModel {
   runs: Array<[string, ReviewActionId]> = [];
   edits: Array<[string, string]> = [];
   items: ReviewRow[] = [
-    { key: "q:aaaa1111", label: "rule change", tone: "accent", id: "[m:aaaa1111]", title: "Callers must use TokenCache.refresh.", meta: "personal", summary: "suggested: Callers must use TokenCache.renew." },
-    { key: "c:bbbb2222|cccc3333", label: "conflict", tone: "warning", id: "[m:bbbb2222]", title: "Deploys run on Fridays.", meta: "shared", summary: "conflicts with [m:cccc3333] Deploys never run on Fridays." },
-    { key: "f:dddd4444", label: "harm", tone: "error", id: "[m:dddd4444]", title: "Clean with rm -rf.", meta: "personal · dormant", summary: "acted on with a harmful effect (harm 1.20)" },
+    { key: "q:aaaa1111", label: "rule change", tone: "accent", id: "[m:aaaa1111]", title: "Callers must use TokenCache.refresh.", meta: "project", summary: "suggested: Callers must use TokenCache.renew." },
+    { key: "c:bbbb2222|cccc3333", label: "conflict", tone: "warning", id: "[m:bbbb2222]", title: "Deploys run on Fridays.", meta: "project", summary: "conflicts with [m:cccc3333] Deploys never run on Fridays." },
+    { key: "f:dddd4444", label: "harm", tone: "error", id: "[m:dddd4444]", title: "Clean with rm -rf.", meta: "project · dormant", summary: "acted on with a harmful effect (harm 1.20)" },
   ];
   rows(): ReviewRow[] {
     return [...this.items];

@@ -108,7 +108,7 @@ export class Janus {
    */
   uncheckedTokens(input: JanusInput, extraTokens = 0): number {
     const cap = this.maxInputTokens();
-    const stack = renderStack(input.state.stack, input.round);
+    const stack = renderStack(input.state.activeStack, input.round);
     const user = input.userMessage ? clipTokens(sanitize(input.userMessage), Math.floor(cap / 4)) : "";
     const from = this.uncheckedStart(input.entries, input.sinceEntryId);
     const recent = from < input.entries.length ? renderSpan(input.entries, from, input.entries.length, { toolOutputTokens: 300 }) : "";
@@ -118,7 +118,7 @@ export class Janus {
   /** Evidence (§5.2.2): stable parts first, capped at `janus.maxInputTokens`. */
   evidence(input: JanusInput): { intent_stack: string; recent_rounds: string; user_message?: string } {
     const cap = this.maxInputTokens();
-    const stack = renderStack(input.state.stack, input.round);
+    const stack = renderStack(input.state.activeStack, input.round);
     const user = input.userMessage ? clipTokens(sanitize(input.userMessage), Math.floor(cap / 4)) : undefined;
     const recentSpan = lastRounds(input.entries, input.units, 2);
     const from = input.sinceEntryId !== undefined ? Math.min(recentSpan.from, this.uncheckedStart(input.entries, input.sinceEntryId)) : recentSpan.from;
@@ -129,7 +129,7 @@ export class Janus {
 
   private questions(input: JanusInput): DecisionQuestion[] {
     const qs: DecisionQuestion[] = [];
-    const open = [...input.state.stack].reverse().slice(0, this.cfg.janus.maxDepth);
+    const open = [...input.state.activeStack].reverse().slice(0, this.cfg.janus.maxDepth);
     for (const i of open) {
       qs.push({
         kind: "choice",
@@ -176,6 +176,7 @@ export class Janus {
     let stillOpen = stack.length;
     for (let j = stack.length - 1; j >= 0; j--) {
       const intent = stack[j]!;
+      if (intent.queued) break; // Only started work has closure evidence.
       const a = answers[`close.${intent.id}`];
       const probs = a?.kind === "choice" ? a.probs : undefined;
       if (!probs) break;
@@ -217,6 +218,8 @@ export class Janus {
       return plan;
     }
     const innermost = remaining[remaining.length - 1]!;
+    // A normal close already starts the next to-do; don't advise opening a duplicate.
+    if (innermost.queued && !(focus === "new_root" && (redirect ?? 0) >= 0.8)) return plan;
     if (focus === "deepen" && p >= tauOpen) {
       if (!atDepthCap) plan.kindle = { parentId: innermost.id, focus, note: `A sub-purpose of "${innermost.label}" is starting.` };
     } else if (focus === "successor" && p >= tauOpen) {

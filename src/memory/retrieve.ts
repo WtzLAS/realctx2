@@ -17,10 +17,13 @@ export const SEEDS = 5;
 const MAX_HOPS = 2;
 const HOP_DECAY = 0.5;
 const NODES_PER_QUERY = 15;
-const SCOPE_WEIGHT: Record<ScopeName, number> = { personal: 1.0, shared: 1.0, global: 0.8 };
+const SCOPE_WEIGHT: Record<ScopeName, number> = { project: 1.0, global: 0.8 };
 const PATH_BOOST = 1.5;
 
 export interface RetrieveOptions {
+  /** Search this root only, or all known roots for user-facing searches. */
+  projectRoot?: string;
+  across?: boolean;
   scopes?: ScopeName[];
   limit?: number;
   /** Repo path for the path boost (the `path` tool argument or the focus directory). */
@@ -46,7 +49,7 @@ export interface TurnHit {
   score: number;
 }
 
-const key = (ref: ScopedNode) => `${ref.scope}:${ref.node.id}`;
+const key = (ref: ScopedNode) => `${ref.projectRoot ? `${ref.projectRoot}:` : ""}${ref.scope}:${ref.node.id}`;
 
 export class Retriever {
   private readonly s: MemoryServices;
@@ -73,7 +76,7 @@ export class Retriever {
       const h = g.handle(scope);
       if (!h.index) continue;
       const active = (id: string) => {
-        const n = h.store.sd.getNode(id);
+        const n = g.getIn(scope, id);
         return !!n && statuses.includes(n.status);
       };
       const semantic = this.s.sim.searchVectors(h.index.vectors, enc, { limit: 30, floor: true, filter: active }).hits;
@@ -82,7 +85,7 @@ export class Retriever {
       const lex = new Map(lexical.map((x) => [x.id, x.score]));
       for (const hit of rrf([semantic, lexical])) {
         const node = g.getIn(scope, hit.id);
-        if (node && g.get(node.id)?.scope === scope) candidates.push({ ref: { scope, node }, rrf: hit.score, sem: sem.get(hit.id) ?? 0, lex: lex.get(hit.id) ?? 0 });
+        if (node && statuses.includes(node.status)) candidates.push({ ref: { scope, node }, rrf: hit.score, sem: sem.get(hit.id) ?? 0, lex: lex.get(hit.id) ?? 0 });
       }
     }
     // memories anchored at the query's path are preferred when seeds are picked
@@ -108,7 +111,8 @@ export class Retriever {
     for (let hop = 0; hop < MAX_HOPS && frontier.length; hop++) {
       const next: typeof frontier = [];
       for (const cur of frontier) {
-        for (const nb of g.neighbors(cur.ref, { activeOnly: true })) {
+        for (const nb of g.neighbors(cur.ref, { activeOnly: true, scopes })) {
+          if (!statuses.includes(nb.other.node.status)) continue;
           const src = nb.direction === "out" ? cur.ref.node : nb.other.node;
           const dst = nb.direction === "out" ? nb.other.node : cur.ref.node;
           const kappa = src.layer === "short" && dst.layer === "long" ? kappaAct : 1.0;
@@ -135,6 +139,35 @@ export class Retriever {
 
   /** Retrieval core for one query (§6.4.3). */
   async retrieve(query: string, opts: RetrieveOptions = {}): Promise<Hit[]> {
+    const projects = this.s.projects;
+    if (projects && (opts.across || opts.projectRoot)) {
+      const { across: _across, projectRoot, ...local } = opts;
+      projects.refresh();
+      const selected = projects.at(projectRoot);
+      if (!selected) return [];
+      const hits: Hit[] = [];
+      const add = async (owner: typeof selected) => {
+        const peer = owner.graph !== this.s.graph;
+        if (peer && opts.scopes && !opts.scopes.includes("project")) return;
+        if (peer) owner.graph.refresh();
+        const found = await owner.retriever.retrieve(query, { ...local, count: false, path: peer && !projectRoot ? undefined : opts.path });
+        for (const h of found) {
+          // Rules are actionable only in the owning root. Its path events deliver them.
+          if (peer && opts.pushOnly && (h.ref.node.kind === "rule" || h.ref.node.origin === "instructions")) continue;
+          hits.push({ ...h, ref: projects.tag(owner, h.ref), score: h.score * (peer && !projectRoot ? 0.85 : 1) });
+        }
+      };
+      await add(selected);
+      if (!projectRoot && (!opts.scopes || opts.scopes.includes("project"))) {
+        for (const other of projects.others()) {
+          if (opts.signal?.aborted) break;
+          await add(other);
+        }
+      }
+      const ranked = hits.sort((a, b) => b.score - a.score).slice(0, opts.limit ?? NODES_PER_QUERY);
+      if (opts.count !== false) for (const h of ranked) projects.at(h.ref.projectRoot)?.accounting.bump(h.ref.scope, h.ref.node.id, "retrieved", 1);
+      return ranked;
+    }
     const g = this.s.graph;
     const scopes = (opts.scopes ?? g.visible()).filter((s) => g.has(s));
     const statuses = opts.history ? ["active", "dormant"] : ["active"];
@@ -148,9 +181,9 @@ export class Retriever {
     for (const { ref, a, seed } of activation.values()) {
       const n = ref.node;
       // 5. filters
-      if (!statuses.includes(n.status)) continue;
+      if (!scopes.includes(ref.scope) || !statuses.includes(n.status)) continue;
       if (opts.exclude?.has(n.id)) continue;
-      if (!opts.history && !g.isChainHead(ref)) continue;
+      if (!opts.history && !g.isChainHead(ref, scopes)) continue;
       if (opts.pushOnly && effectiveUrgency(n, this.s.cfg) === "passive") continue;
       const { mw } = memoryWorth(n.counters);
       const score = a * (0.2 + 0.8 * strengthAt(n, now)) * (0.5 + mw) * (1 - 0.5 * irrelevanceRate(n)) * SCOPE_WEIGHT[ref.scope] * (pathHits.has(key(ref)) ? PATH_BOOST : 1.0);
@@ -162,8 +195,10 @@ export class Retriever {
     // contradicting pairs are returned together
     const present = new Set(out.map((h) => key(h.ref)));
     for (const h of [...out]) {
-      for (const other of g.contradictions(h.ref)) {
+      for (const other of g.contradictions(h.ref, scopes)) {
         if (present.has(key(other)) || opts.exclude?.has(other.node.id)) continue;
+        if (!opts.history && !g.isChainHead(other, scopes)) continue;
+        if (opts.pushOnly && effectiveUrgency(other.node, this.s.cfg) === "passive") continue;
         present.add(key(other));
         out.push({ ref: other, score: h.score * 0.99, activation: h.activation, seed: false });
       }
@@ -220,12 +255,12 @@ export class Retriever {
     const cfg = this.s.cfg.memory.proactive;
     const none = { cards: [], text: "", considered: 0 };
     const query = [purpose.label, purpose.reason, purpose.parentLabel ?? ""].filter(Boolean).join("\n");
-    const hits = (await this.retrieve(query, { limit: cfg.candidates, pushOnly: true, path: opts.path, exclude: opts.exclude, signal: opts.signal })).filter((h) => proactiveEligible(h.ref.node)).slice(0, cfg.candidates);
+    const hits = (await this.retrieve(query, { limit: cfg.candidates, across: true, pushOnly: true, path: opts.path, exclude: opts.exclude, signal: opts.signal })).filter((h) => proactiveEligible(h.ref.node)).slice(0, cfg.candidates);
     if (!hits.length || !this.s.decision.available()) return { ...none, considered: hits.length };
     const questions: DecisionQuestion[] = [{ kind: "binary", name: "inject_any", instructions: "Would any of these memories help with this purpose?" }];
     hits.forEach((_, k) => questions.push({ kind: "binary", name: `rel.${k}`, instructions: `Would memory ${k} help with this purpose?` }));
     const answers = await this.s.decision.decide(
-      { purpose: { label: purpose.label, reason: purpose.reason, parent: purpose.parentLabel ?? null }, memories: hits.map((h, k) => ({ k, kind: h.ref.node.kind, text: `${h.ref.node.title}\n${h.ref.node.text}`.slice(0, 800) })) },
+      { purpose: { label: purpose.label, reason: purpose.reason, parent: purpose.parentLabel ?? null }, memories: hits.map((h, k) => ({ k, kind: h.ref.node.kind, project: h.ref.projectRoot, text: `${h.ref.node.title}\n${h.ref.node.text}`.slice(0, 800) })) },
       questions,
       { callSite: "proactive.gate", timeoutMs: TIMEOUTS.gate, signal: opts.signal },
     );
@@ -241,7 +276,7 @@ export class Retriever {
     if (!chosen.length) return { ...none, considered: hits.length };
     // `immediate` and `hint` memories get full cards; `caption` memories one line each
     const captionIds = new Set(chosen.filter((r) => effectiveUrgency(r.node, this.s.cfg) === "caption").map((r) => r.node.id));
-    const rendered = renderCards(chosen, this.s.graph, this.s.paths, { budgetTokens: cfg.maxTokens, captionIds });
+    const rendered = renderCards(chosen, this.s.graph, this.s.paths, { budgetTokens: cfg.maxTokens, projects: this.s.projects, captionIds });
     return { cards: rendered.shown, text: rendered.text, considered: hits.length };
   }
 }
@@ -344,13 +379,13 @@ export class ThoroughSearch {
     for (const h of memory) {
       const n = h.ref.node;
       const quotes = n.evidence.map((e) => `"${e.quote}"`).join("\n");
-      add(`m:${n.id}`, `${bracket("m", n.id)} ${h.ref.scope} · ${n.kind} · as of ${(n.validFrom ?? n.createdAt).slice(0, 10)}${n.validTo ? ` · superseded ${n.validTo.slice(0, 10)}` : ""}`, [n.text, quotes].filter(Boolean).join("\n"));
+      add(`m:${n.id}`, `${bracket("m", n.id)} ${h.ref.scope}${h.ref.projectRoot ? ` (${h.ref.projectRoot})` : ""} · ${n.kind} · as of ${(n.validFrom ?? n.createdAt).slice(0, 10)}${n.validTo ? ` · superseded ${n.validTo.slice(0, 10)}` : ""}`, [n.text, quotes].filter(Boolean).join("\n"));
     }
     for (const t of turns) add(t.row.id, `[${t.row.id}] ${t.row.kind} turn · ${t.row.at.slice(0, 16)}`, clipTokens(t.row.text, 500));
     return { text: blocks.join("\n\n"), sources };
   }
 
-  async run(query: string, opts: { memory: boolean; turns: boolean; scopes?: ScopeName[]; sessions?: string[]; path?: string; history?: boolean; count?: boolean; budgetTokens: number; signal?: AbortSignal }): Promise<ThoroughResult> {
+  async run(query: string, opts: { projectRoot?: string; memory: boolean; turns: boolean; scopes?: ScopeName[]; sessions?: string[]; path?: string; history?: boolean; count?: boolean; budgetTokens: number; signal?: AbortSignal }): Promise<ThoroughResult> {
     const aux = this.s.aux;
     const usable = !!aux?.available();
     // 1. plan
@@ -371,7 +406,7 @@ export class ThoroughSearch {
     const history = opts.history || plan?.temporal === true;
     const wide = plan?.aggregate === true;
     const queries = [query, ...(plan?.queries ?? [])];
-    const rOpts = { scopes: opts.scopes, path: opts.path, history, count: opts.count, signal: opts.signal, limit: 15 };
+    const rOpts = { across: true, projectRoot: opts.projectRoot, scopes: opts.scopes, path: opts.path, history, count: opts.count, signal: opts.signal, limit: 15 };
     const seenM = new Set<string>();
     const seenT = new Set<string>();
     let memoryHits: Hit[] = [];

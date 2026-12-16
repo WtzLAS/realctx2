@@ -40,10 +40,11 @@ export interface StoreOptions {
   cfg: Config;
   /** Lock file guarding flushes and compactions of this scope. */
   lockFile: string;
-  /** Shared scope: git access for the repo that holds the store. */
+  /** Optional Git history for recovering legacy inputs. */
   git?: Git | null;
-  /** Shared scope: crash journal and buffer for counter-only deltas (§7.5). */
+  /** Crash journal and optional buffer for counter-only deltas. */
   journalFile?: string;
+  counterFlushThreshold?: number;
   /** Optional PeerID lease pool file (§7.8). */
   peersFile?: string;
   /** Local bookkeeping file (which versions were already checked for ID collisions, §8.1.2). */
@@ -53,7 +54,7 @@ export interface StoreOptions {
   clock?: Clock;
   /** Never create or write files (untrusted or version-gated stores). */
   readOnly?: boolean;
-  /** Do not create the directory when it is missing (shared store before first write). */
+  /** Do not create the directory when it is missing. */
   lazyCreate?: boolean;
 }
 
@@ -70,7 +71,6 @@ export interface FlushResult {
 }
 
 const LFS_HEADER = "version https://git-lfs.github.com/spec/v1";
-const MIN_SHARED_COMPACT_DAYS = 7;
 
 function stamp(d: Date): string {
   return d.toISOString().replace(/[-:.]/g, "");
@@ -162,7 +162,7 @@ export class ScopeStore {
 
   constructor(opts: StoreOptions) {
     this.opts = opts;
-    // Personal/global use the local fallback only if neither on-disk format fits.
+    // Local stores use the local fallback only if neither on-disk format fits.
     this.pending = new PendingJournal(opts.journalFile ?? `${opts.lockFile}.pending`);
     this.scope = opts.scope;
     this.storeId = opts.storeId;
@@ -218,37 +218,10 @@ export class ScopeStore {
     ensureDir(this.snapshotsDir);
     ensureDir(this.updatesDir);
     if (!existsSync(this.storeFile)) {
-      const scopeLabel = this.scope === "shared" ? "project-shared" : this.scope === "personal" ? "project-personal" : "global";
-      writeJson(this.storeFile, { format: 2, scope: scopeLabel, ...(this.opts.projectId ? { projectId: this.opts.projectId } : {}), ...(this.opts.storeJson ?? {}) });
-    }
-    if (this.scope === "shared") this.writeSharedExtras();
-  }
-
-  private writeSharedExtras(): void {
-    const attrs = join(this.dir, ".gitattributes");
-    if (!existsSync(attrs)) {
-      const mode = this.opts.cfg.storage.gitLfs;
-      const lfs = mode === "on" || (mode === "auto" && this.opts.git?.lfsAvailable() === true);
-      writeFileAtomic(attrs, sharedGitattributes(lfs));
-    }
-    const readme = join(this.dir, "README.md");
-    if (!existsSync(readme)) writeFileAtomic(readme, SHARED_README);
-  }
-
-  usesLfs(): boolean {
-    try {
-      return /filter=lfs/.test(readFileSync(join(this.dir, ".gitattributes"), "utf8"));
-    } catch {
-      return false;
+      writeJson(this.storeFile, { format: 2, scope: this.scope, ...(this.opts.projectId ? { projectId: this.opts.projectId } : {}), ...(this.opts.storeJson ?? {}) });
     }
   }
 
-  /** `/realctx2 git lfs`: future files go to LFS; history is not rewritten (§7.4). */
-  switchToLfs(): boolean {
-    if (this.scope !== "shared" || this.readOnly) return false;
-    writeFileAtomic(join(this.dir, ".gitattributes"), sharedGitattributes(true));
-    return true;
-  }
 
   // ───────────── loading (§7.6)
   open(): this {
@@ -350,7 +323,7 @@ export class ScopeStore {
     this.unloadedReason = "Store contains Git LFS pointers: install git-lfs, then run `git lfs pull`";
     this.problem(undefined, this.unloadedReason);
     const git = this.opts.git;
-    if (!first || this.readOnly || !git || this.scope !== "shared") return;
+    if (!first || this.readOnly || !git) return;
     const root = git.root();
     if (!root) return;
     const rel = relative(root, this.dir).split("\\").join("/");
@@ -399,6 +372,7 @@ export class ScopeStore {
       this.waitForLfs(pointer);
       return { doc: freshDoc(), stranded: [] };
     }
+    if (!complete && !this.problems.length) this.problem(undefined, "incomplete store: invalid snapshot ancestry or missing input");
     this.manifests = manifests;
     this.seen = new Set(ordered.map((b) => b.name));
     const doc = freshDoc();
@@ -532,7 +506,7 @@ export class ScopeStore {
   }
 
   // ───────────── writing (§7.5)
-  /** One logical operation: commit, and journal shared changes so a crash loses nothing. */
+  /** One logical operation: commit, and journal changes so a crash loses nothing. */
   commit(message?: string): void {
     this.sd.commit(message);
     this.journal();
@@ -556,11 +530,9 @@ export class ScopeStore {
 
   /**
    * Write pending changes as one immutable update file.
-   * Shared scope: only substantive changes flush on their own; counter-only deltas wait in the
-   * journal until `force`, or until `shared.counterFlushThreshold` deltas are buffered (§7.5).
    *
    * `wait: false` never blocks the thread on the store lock: while another process holds it (a
-   * compaction in the worker), the changes stay unflushed (shared ones journaled) and the result
+   * compaction in the worker), the changes stay unflushed (journaled if configured) and the result
    * is `deferred`. In-session flushes use it; session end and the worker wait.
    */
   flush(opts: { force?: boolean; keepPurges?: boolean; wait?: boolean } = {}): FlushResult {
@@ -571,7 +543,7 @@ export class ScopeStore {
     // flushes made during a session pass `keepPurges`
     if (this.pendingPurge.size > 0 && !opts.keepPurges) return this.purgeFlush();
     if (!this.hasUnflushed() || this.sd.dirty === "none") return none;
-    if (this.scope === "shared" && !opts.force && this.sd.dirty === "counters" && this.sd.counterDeltas < this.opts.cfg.shared.counterFlushThreshold) {
+    if (this.opts.journalFile && !opts.force && this.sd.dirty === "counters" && this.sd.counterDeltas < (this.opts.counterFlushThreshold ?? 0)) {
       const file = this.journal();
       return { file, bytes: 0, kind: file ? "journal" : "deferred" };
     }
@@ -860,19 +832,6 @@ export class ScopeStore {
     else if (newest && ageDays > cfg.maxAgeDays && s.updates >= 1) reason = `snapshot is ${Math.floor(ageDays)} days old`;
     else if (live.length > 1) reason = `${live.length} live snapshots to fold`;
     if (!reason) return null;
-    if (this.scope === "shared") {
-      const policy = this.opts.cfg.shared.compactOn;
-      if (policy === "manual") return null;
-      const git = this.opts.git;
-      if (git?.isRepo()) {
-        if (policy === "default-branch" && git.branch() !== localBranchName(git.defaultBranch(this.opts.cfg.shared.defaultBranch))) return null;
-        const root = git.root()!;
-        // only with a clean store directory, so a compaction never mixes with half-staged files
-        if (git.hasUncommitted(relative(root, this.dir).split("\\").join("/"))) return null;
-      }
-      // avoid compacting a shared store more than once a week
-      if (newest && ageDays < MIN_SHARED_COMPACT_DAYS && s.updates < cfg.maxUpdateFiles * 2) return null;
-    }
     return reason;
   }
 
@@ -891,8 +850,8 @@ export class ScopeStore {
   /** Shallow root for a compaction off the default branch: the newest snapshot also on the default branch. */
   private branchRoot(): Frontiers | null {
     const git = this.opts.git;
-    if (this.scope !== "shared" || !git?.isRepo()) return null;
-    const def = git.defaultBranch(this.opts.cfg.shared.defaultBranch);
+    if (!git?.isRepo()) return null;
+    const def = git.defaultBranch(null);
     if (!def) return null;
     const branch = git.branch();
     if (!branch || branch === localBranchName(def)) return null;
@@ -1036,9 +995,24 @@ export class ScopeStore {
     return this.withLock(() => {
       this.refresh();
       if (this.unloaded) return { file: null, bytes: 0, kind: "deferred" };
-      for (const id of this.pendingPurge) this.sd.deleteNode(id);
-      this.sd.commit("purge");
-      const result = this.compactLocked({ nonLagged: true, reason: "purge" });
+      // Persist the *tombstones*, not the physical deletions. On restart open()
+      // uses them to retry the purge, including any unrelated unflushed writes.
+      if (this.hasUnflushed() && this.sd.dirty !== "none" && !this.journal(true)) {
+        this.problem(undefined, "purge checkpoint failed; pending purge retained");
+        return { file: null, bytes: 0, kind: "deferred" };
+      }
+      const original = this.sd;
+      const work = new ScopeDoc(original.doc.fork());
+      work.doc.setRecordTimestamp(true);
+      this.sd = work;
+      let result: FlushResult | null = null;
+      try {
+        for (const id of this.pendingPurge) work.deleteNode(id);
+        work.commit("purge");
+        result = this.compactLocked({ nonLagged: true, reason: "purge" });
+      } finally {
+        this.sd = original;
+      }
       if (result?.file) {
         this.pendingPurge.clear();
         // the old document still holds the purged operations in its history
@@ -1055,7 +1029,7 @@ export class ScopeStore {
       } else {
         this.problems.push({ problem: "purge could not rewrite store files; pending purge retained" });
       }
-      return result ?? { file: null, bytes: 0, kind: "none" as const };
+      return result ?? { file: this.journalPath, bytes: 0, kind: "deferred" as const };
     });
   }
 
@@ -1203,6 +1177,7 @@ export class ScopeStore {
       res = this.flush(opts);
     } catch (e) {
       this.problems.push({ problem: `flush at close failed: ${errMsg(e)}` });
+      res = { file: this.journal(true), bytes: 0, kind: "deferred" };
     }
     this.opened = false;
     this.lfsAbort.abort();
@@ -1234,24 +1209,3 @@ function localBranchName(ref: string | null): string | null {
   if (!ref) return null;
   return ref.replace(/^origin\//, "");
 }
-
-
-export function sharedGitattributes(lfs: boolean): string {
-  const loro = lfs ? "*.loro filter=lfs diff=lfs merge=lfs -text linguist-generated=true" : "*.loro binary linguist-generated=true";
-  return ["# realctx2 shared memory store: files are immutable and merged by realctx2, never by git (§7.4).", loro, "snapshots/*.json linguist-generated=true", ""].join("\n");
-}
-
-const SHARED_README = `# realctx2 shared memory
-
-This directory holds the project's shared agent memory, written by
-[realctx2](https://www.npmjs.com/package/realctx2).
-
-- \`snapshots/\` and \`updates/\` contain immutable Loro CRDT files. Git only ever sees them
-  being added or deleted, so they merge cleanly on every platform. **Do not edit, rename or
-  resolve them by hand** — if git ever reports a conflict here, keep both sides' files.
-- \`config.json\` (optional) holds non-sensitive project overrides.
-- Indexes, embeddings and caches are never stored here; they live on each machine.
-
-Commit this directory together with your code. To browse or change what it contains, use
-\`/realctx2 review\`, \`/realctx2 forget\` and \`/realctx2 status\` inside the agent.
-`;

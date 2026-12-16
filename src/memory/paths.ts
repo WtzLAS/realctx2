@@ -323,7 +323,7 @@ export class PathTracker {
   }
 
   private projectScopes(): ScopeName[] {
-    return (["personal", "shared"] as ScopeName[]).filter((s) => this.graph.has(s) && this.graph.writable(s));
+    return (["project"] as ScopeName[]).filter((s) => this.graph.has(s) && this.graph.writable(s));
   }
 
   private commit(message: string): void {
@@ -458,8 +458,7 @@ export class PathTracker {
     for (const scope of this.projectScopes()) {
       const sd = this.graph.sd(scope);
       // The commit this checkout was last reconciled at is kept in the local index, not in the
-      // document: a session that finds nothing changed writes nothing, so pulling a teammate's
-      // commits never dirties the shared store (§7.5).
+      // document: a session that finds nothing changed writes nothing (§7.5).
       const index = this.graph.handle(scope).index;
       const headKey = `paths.head:${this.root}`;
       let seenHead: string | undefined;
@@ -594,7 +593,7 @@ export class PathTracker {
           const since = cur.data.absentSince ?? cur.data.lastSeen.at;
           if (!since || daysBetween(since, now) < cfg.absentToDeletedDays) continue;
           if (git) {
-            const def = git.defaultBranch(this.graph.cfg.shared.defaultBranch);
+            const def = git.defaultBranch(null);
             if (def && git.existsAt(def, cur.path)) continue;
           }
           sd.patchPath(cur.id, { status: "deleted" });

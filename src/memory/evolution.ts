@@ -70,7 +70,7 @@ export class QueryCaches {
     this.global = new QueryCache(globalDir ? join(globalDir, "querycache.jsonl") : null);
     this.project = projectDir ? new QueryCache(join(projectDir, "querycache.jsonl")) : null;
   }
-  /** Record a query against the scopes it touched. Query text never enters the shared store. */
+  /** Record a query against the scopes it touched. Query caches stay local. */
   record(query: string, scopes: ScopeName[]): void {
     for (const scope of new Set(scopes)) {
       if (scope === "global") this.global.add(query, scope);
@@ -329,8 +329,8 @@ export class Evolution {
       Math.min(1, cands.nearDuplicates / n),
       Math.min(1, st.contradictPairs / n),
       scope === "global" ? 1 : 0,
-      scope === "personal" ? 1 : 0,
-      scope === "shared" ? 1 : 0,
+      scope === "project" ? 1 : 0,
+      0, // reserved to keep existing policy checkpoints compatible
       phase === "T0" ? 1 : 0,
       phase === "T1" ? 1 : 0,
       phase === "T2" ? 1 : 0,
@@ -1067,21 +1067,12 @@ export class Evolution {
     report.fusion = await this.fusion(scope, { signal: opts.signal });
     const cfg = this.s.cfg.evolution;
     if (cfg.policy === "off") return report;
-    let propose = false;
-    if (scope === "shared") {
-      if (cfg.sharedStrategy === "off") return report;
-      propose = cfg.sharedStrategy === "propose";
-      // at most one strategy pass per day per machine on the shared scope
-      const last = this.log.lastSharedPass();
-      if (last && daysBetween(last, this.s.clock()) < 1) return report;
-      this.log.markSharedPass(this.s.clock().toISOString());
-    }
     const used: Record<Operator, number> = { abstract: 0, refine: 0, bridge: 0, reframe: 0 };
     const recent = this.log.attempts(64).filter((a) => a.scope === scope);
     const total = opts.attempts ?? cfg.attemptsPerPass;
     for (let round = 0; round < total; round++) {
       if ((report.stopped = stop() ?? undefined)) break;
-      const attempt = await this.attempt(scope, { round, used, recent, propose }, opts.signal);
+      const attempt = await this.attempt(scope, { round, used, recent }, opts.signal);
       if (!attempt) break;
       used[attempt.a.operator]++;
       recent.push(attempt);

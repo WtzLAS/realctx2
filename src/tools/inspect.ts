@@ -163,8 +163,9 @@ export async function runInspect(env: ToolEnv, raw: Record<string, unknown>, ctx
   const done = (text: string, details: Record<string, unknown>) => ok(text, { ...details, deliveries: count ? deliveries : [] });
 
   if (id.type === "m") {
-    const mem = env.memory;
-    const ref = mem?.graph.get(id.id) ?? null;
+    const found = env.memory?.projects.find(id.id, str(raw.project_root));
+    const mem = found?.memory ?? env.memory;
+    const ref = found?.ref;
     if (!mem || !ref) {
       const aliases = mem?.graph.aliasesOf(id.id) ?? [];
       if (aliases.length) return fail(`[${id.full}] was re-keyed after an ID collision: see ${aliases.map((a) => `[m:${a.node.id}]`).join(", ")}.`);
@@ -176,8 +177,8 @@ export async function runInspect(env: ToolEnv, raw: Record<string, unknown>, ctx
       mem.accounting.bump(ref.scope, ref.node.id, "expanded", 1);
       mem.accounting.touch(ref.scope, ref.node.id);
     }
-    deliveries.push({ id: id.full, kind: "card", channel: "inspect", nodeIds: [ref.node.id], scope: ref.scope, text: ref.node.title, signature: ref.node.signature, full: false });
-    return done(out.text, out.details);
+    deliveries.push({ id: id.full, kind: "card", channel: "inspect", nodeIds: [ref.node.id], scope: ref.scope, projectRoot: ref.projectRoot, text: ref.node.title, signature: ref.node.signature, full: false });
+    return done(ref.projectRoot ? `Project: ${ref.projectRoot}\n${out.text}` : out.text, { ...out.details, project_root: ref.projectRoot });
   }
 
   if (id.type === "t") {

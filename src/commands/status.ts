@@ -1,19 +1,16 @@
 /** `/realctx2 status | stack | tree | policy | doctor` (§10). */
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { autoMemoryState } from "../adapters/claude-code/settings.ts";
 import type { Host } from "../core/host.ts";
 import type { CommandIO, ConsolidationRecord, EntryView } from "../core/types.ts";
-import { outcomeWord } from "../context/render.ts";
+import { outcomeWord, queuedInOrder, renderQueued } from "../context/render.ts";
 import { sumTokens, workingTail } from "../context/rounds.ts";
 import { OPERATORS } from "../memory/policy.ts";
 import { describeRecovery } from "../storage/recover.ts";
 import { REALCTX2_VERSION } from "../storage/schema.ts";
-import { sharedGitattributes } from "../storage/store.ts";
 import { errMsg } from "../util/errors.ts";
-import { existsSync, listFiles, readJsonl } from "../util/fs.ts";
+import { listFiles, readJsonl } from "../util/fs.ts";
 import { runSync } from "../util/git.ts";
-import { checkSharedIgnored, describeIgnoreProblem } from "../util/gitignore.ts";
 import { parseId } from "../util/ids.ts";
 import { hasSecrets } from "../util/secrets.ts";
 import { num, table } from "./args.ts";
@@ -22,13 +19,6 @@ function pct(a: number, b: number): string {
   return b > 0 ? `${Math.round((a / b) * 100)}%` : "?";
 }
 
-/** Shared store files git has not committed yet. */
-export function uncommittedShared(host: Host): string[] {
-  const p = host.project;
-  if (!p.git || !p.sharedDir || !p.root || !existsSync(p.sharedDir)) return [];
-  const res = p.git.git(["status", "--porcelain", "--", p.sharedDir]);
-  return res.code === 0 ? res.stdout.split("\n").filter((l) => l.trim()) : [];
-}
 
 export async function status(host: Host, io: CommandIO): Promise<void> {
   const e = host.engine;
@@ -45,8 +35,10 @@ export async function status(host: Host, io: CommandIO): Promise<void> {
   }
   if (s.stack.length) {
     lines.push("Open intents (outermost first):");
-    s.stack.forEach((i, d) => lines.push(`${"  ".repeat(d + 1)}- ${i.label} (open for ${Math.max(0, s.round - i.openedRound)} rounds) — done when: ${i.success}`));
+    e.state.activeStack.forEach((i, d) => lines.push(`${"  ".repeat(d + 1)}- ${i.label} (open for ${Math.max(0, s.round - i.openedRound)} rounds) — done when: ${i.success}`));
   } else lines.push("Open intents: none");
+  const queued = queuedInOrder(s.stack);
+  if (queued.length) lines.push(renderQueued(queued));
   const recent = [...e.state.records.values()].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)).slice(0, 5);
   if (recent.length) {
     lines.push(`Consolidations: ${e.state.records.size} (frontier level ${s.frontier}; ${s.foldsSkippedByCost} fold(s) skipped by the cost check; drift reminders ${s.driftReminders}×)`);
@@ -72,19 +64,12 @@ export async function status(host: Host, io: CommandIO): Promise<void> {
       const st = store.stats();
       const nodes = mem.graph.all([scope]);
       const active = nodes.filter((n) => n.node.status === "active").length;
-      rows.push([`  ${scope}`, `${active} active / ${nodes.length} memories`, `${st.updates} update file(s), ${st.snapshots} snapshot(s)`, store.readOnly ? "read-only" : store.hasUnflushed() && store.sd.dirty !== "none" ? (scope === "shared" && store.sd.dirty === "counters" ? "use counters buffered" : "unflushed changes") : store.exists() ? "flushed" : "not created yet"]);
+      rows.push([`  ${scope}`, `${active} active / ${nodes.length} memories`, `${st.updates} update file(s), ${st.snapshots} snapshot(s)`, store.readOnly ? "read-only" : store.hasUnflushed() && store.sd.dirty !== "none" ? "unflushed changes" : store.exists() ? "flushed" : "not created yet"]);
     }
     lines.push("Stores:");
     lines.push(table(rows));
-    if (host.project.sharedDir && !mem.graph.has("shared")) lines.push(`  shared: not loaded${host.trusted ? " (no shared store in this repository yet; it is created by the first shared write)" : " (the project is not trusted)"}`);
-    if (mem.graph.has("shared")) {
-      const ignored = host.project.inGit && host.project.root ? checkSharedIgnored(host.project.root) : undefined;
-      if (ignored) lines.push(`  ⚠ ${describeIgnoreProblem(ignored)}`);
-      else {
-        const pending = uncommittedShared(host);
-        lines.push(`  shared memory follows the git branch · ${pending.length ? `${pending.length} shared file change(s) not committed yet (git add ${relShared(host)} && git commit)` : "nothing to commit"}`);
-      }
-    }
+    const others = mem.projects.knownRoots();
+    if (others.length) lines.push(`Other local projects (${others.length}): ${others.join(", ")}`);
     if (mem.lastReconcile && (mem.lastReconcile.moved.length || mem.lastReconcile.deleted.length || mem.lastReconcile.flagged.length)) lines.push(`Paths: ${mem.lastReconcile.moved.length} moved, ${mem.lastReconcile.deleted.length} deleted, ${mem.lastReconcile.flagged.length} rule(s) flagged at session start`);
     const reappeared = safe(() => mem.instructions.reappeared(), []);
     if (reappeared.length) lines.push(`Instruction files that reappeared after ingest (ignored for loading; /realctx2 ingest <path> re-slices them): ${reappeared.map((f) => f.display).join(", ")}`);
@@ -105,10 +90,6 @@ export async function status(host: Host, io: CommandIO): Promise<void> {
   io.print(lines.join("\n"));
 }
 
-function relShared(host: Host): string {
-  const p = host.project;
-  return p.sharedDir && p.root ? p.sharedDir.slice(p.root.length + 1) : ".pi/realctx2";
-}
 
 function safe<T>(fn: () => T, fallback: T): T {
   try {
@@ -143,8 +124,10 @@ export async function stack(host: Host, io: CommandIO): Promise<void> {
       lines.push(`${pad}   give up when: ${r.intent.failure}`);
     }
   }
-  const unplaced = e.state.stack.filter((i) => !regions.some((r) => r.intent?.id === i.id));
+  const unplaced = e.state.activeStack.filter((i) => !regions.some((r) => r.intent?.id === i.id));
   for (const i of unplaced) lines.push(`(just kindled, no entries yet) ${i.label}`);
+  const queued = queuedInOrder(e.state.stack);
+  if (queued.length) lines.push(renderQueued(queued));
   io.print(lines.join("\n"));
 }
 
@@ -221,7 +204,7 @@ export function policy(host: Host, io: CommandIO): void {
   const lines: string[] = [];
   const mode = host.cfg.evolution.policy;
   const st = mem.policy?.state;
-  lines.push(`Evolution policy: ${mode}${st ? ` · phase ${st.phase} (${st.attempts} attempts${st.graduatedAt ? `, graduated ${st.graduatedAt.slice(0, 10)}` : ""}${st.demotedAt ? `, demoted ${st.demotedAt.slice(0, 10)}` : ""})` : ""} · shared strategy ${host.cfg.evolution.sharedStrategy}`);
+  lines.push(`Evolution policy: ${mode}${st ? ` · phase ${st.phase} (${st.attempts} attempts${st.graduatedAt ? `, graduated ${st.graduatedAt.slice(0, 10)}` : ""}${st.demotedAt ? `, demoted ${st.demotedAt.slice(0, 10)}` : ""})` : ""}`);
   if (!attempts.length) {
     lines.push("No strategy attempts logged yet. They run during idle maintenance (/realctx2 maintain).");
     return io.print(lines.join("\n"));
@@ -245,7 +228,7 @@ export function policy(host: Host, io: CommandIO): void {
   const actors = ["teacher", "mlp", "rules"].map((who) => `${who} ${recent.filter((a) => a.actor === who).length}`);
   lines.push(`Chosen by: ${actors.join(" · ")}`);
   const proposals = mem.evoLog.proposals();
-  if (proposals.length) lines.push(`Proposals waiting (shared strategy "propose"): ${proposals.length} (/realctx2 review)`);
+  if (proposals.length) lines.push(`Proposals waiting (legacy): ${proposals.length} (/realctx2 review)`);
   io.print(lines.join("\n"));
 }
 
@@ -289,7 +272,6 @@ export async function doctor(host: Host, io: CommandIO): Promise<void> {
       else ok(`Embedding model ${c.model} (${c.kind}) calibrated ${c.calibratedAt.slice(0, 10)} (${c.source}).`);
     }
     // store integrity, stranded updates, LFS, schema versions
-    if (mem.graph.sharedHidden) warn(`Shared store unavailable: ${mem.graph.sharedHidden}`);
     for (const scope of mem.graph.visible()) {
       const store = mem.graph.handle(scope).store;
       const st = store.stats();
@@ -307,27 +289,9 @@ export async function doctor(host: Host, io: CommandIO): Promise<void> {
       if (store.readOnly) warn(`${scope} store is read-only here (schema ${meta.schema}, minWriter ${meta.minWriter}): upgrade realctx2 to write to it.`);
       const versions = new Set(Object.values(meta.peers).map((p) => p.version));
       ok(`${scope} store: ${st.nodes} node(s), ${st.updates} update file(s) (${num(st.updateBytes)} bytes), ${st.snapshots} snapshot(s) (${num(st.snapshotBytes)} bytes), ${st.peers} writer(s)${versions.size > 1 ? `, versions ${[...versions].join(", ")}` : ""}.`);
-      // secrets in the shared store
-      if (scope === "shared") {
-        const leaks = mem.graph.all(["shared"]).filter((n) => hasSecrets(`${n.node.title}\n${n.node.text}\n${n.node.evidence.map((x) => x.quote).join("\n")}`));
-        if (leaks.length) error(`Shared store: ${leaks.length} memor${leaks.length === 1 ? "y looks" : "ies look"} like they contain secrets: ${leaks.slice(0, 5).map((n) => `[m:${n.node.id}]`).join(", ")}. Purge them with /realctx2 forget <id> --purge.`);
-        const dir = host.project.sharedDir!;
-        const ga = join(dir, ".gitattributes");
-        const ignored = host.project.inGit && host.project.root ? checkSharedIgnored(host.project.root) : undefined;
-        if (ignored) warn(describeIgnoreProblem(ignored));
-        // the directory is created by the first shared write
-        if (!store.exists()) ok("Shared store: not created yet (the first shared memory creates it).");
-        else if (!existsSync(ga)) warn(`Shared store: ${ga} is missing (it marks .loro files as binary/generated).`);
-        else {
-          const text = safeRead(ga);
-          const lfs = /filter=lfs/.test(text);
-          if (lfs && !host.project.git?.lfsAvailable()) error("Shared store uses Git LFS, but git-lfs is not installed: install it and run `git lfs pull`.");
-          else if (text.trim() !== sharedGitattributes(lfs).trim()) warn("Shared store: .gitattributes differs from what realctx2 writes.");
-          else ok(`Shared store: .gitattributes is in place (${lfs ? "Git LFS" : "binary"}).`);
-        }
-      }
+      const leaks = mem.graph.all([scope]).filter((n) => hasSecrets(`${n.node.title}\n${n.node.text}\n${n.node.evidence.map((x) => x.quote).join("\n")}`));
+      if (leaks.length) error(`${scope} store: ${leaks.length} memor${leaks.length === 1 ? "y looks" : "ies look"} like they contain secrets: ${leaks.slice(0, 5).map((n) => `[m:${n.node.id}]`).join(", ")}. Purge them with /realctx2 forget <id> --purge.`);
     }
-    if (host.project.sharedDir && !mem.graph.has("shared") && existsSync(join(host.project.sharedDir, "store.json"))) warn(host.trusted ? "The shared store exists but could not be loaded." : "The shared store is not loaded because the project is not trusted.");
     // instruction files that reappeared after ingest
     const reappeared = safe(() => mem.instructions.reappeared(), []);
     if (reappeared.length) warn(`Instruction files reappeared after ingest (ignored for loading): ${reappeared.map((f) => f.display).join(", ")}. Re-slice with /realctx2 ingest <path>.`);
@@ -383,12 +347,4 @@ export async function doctor(host: Host, io: CommandIO): Promise<void> {
   const errors = checks.filter((c) => c.level === "error").length;
   const warnings = checks.filter((c) => c.level === "warn").length;
   io.print([`realctx2 doctor: ${errors} error(s), ${warnings} warning(s)`, ...sorted.map((c) => `${icon[c.level]} ${c.text}`)].join("\n"));
-}
-
-function safeRead(file: string): string {
-  try {
-    return readFileSync(file, "utf8");
-  } catch {
-    return "";
-  }
 }

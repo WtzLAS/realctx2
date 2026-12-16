@@ -81,6 +81,8 @@ function callSummary(key: string, a: Record<string, unknown>): string {
   } else if (key === "intent") {
     if (a.action) parts.push(clean(a.action, 16));
     if (a.label) parts.push(`"${clean(a.label, 80)}"`);
+    const intents = arr(a.intents);
+    if (intents.length) parts.push(`${intents.length} to-do${intents.length === 1 ? "" : "s"}: ${compact(intents.map((i) => rec(i).label))}`);
     if (a.outcome) parts.push(clean(a.outcome, 16));
     if (a.all) parts.push("all");
     else if (typeof a.count === "number" && a.count > 1) parts.push(`×${a.count}`);
@@ -101,7 +103,7 @@ function cardTitles(raw: string): Map<string, string> {
     const next = (lines[i + 1] ?? "").trim();
     // Memory cards put metadata on the `[m:…]` header line and body on the next line;
     // caption-only hits put the caption right after the ID.
-    const looksLikeMeta = /^(?:global|personal|shared)\s*·/.test(rest);
+    const looksLikeMeta = /^(?:global|project)\s*·/.test(rest);
     map.set(id, clean(looksLikeMeta ? next || rest : rest || next, 140));
   }
   return map;
@@ -198,7 +200,7 @@ export function toolRenderers(key: string, displayName?: string): Pick<ToolDefin
         }
         const opened = d.opened && typeof d.opened === "object" ? rec(d.opened) : null;
         if (opened) {
-          lines.push(`${theme.fg("accent", "→ opened")} ${theme.fg("text", `"${clean(opened.label, 120)}"`)}`);
+          lines.push(`${theme.fg("accent", d.action === "close" ? "→ next" : "→ opened")} ${theme.fg("text", `"${clean(opened.label, 120)}"`)}`);
           if (opened.done) lines.push(muted(`  Done when: ${clean(opened.done, expanded ? 400 : 160)}`));
         }
         const updated = d.updated && typeof d.updated === "object" ? rec(d.updated) : null;
@@ -206,6 +208,7 @@ export function toolRenderers(key: string, displayName?: string): Pick<ToolDefin
           lines.push(`${theme.fg("accent", "✎ updated")} ${theme.fg("text", `"${clean(updated.label, 120)}"`)}`);
           if (updated.done) lines.push(muted(`  Done when: ${clean(updated.done, expanded ? 400 : 160)}`));
         }
+        for (const item of arr(d.queued).map(rec)) lines.push(muted(`  □ ${clean(item.label, 120)}`));
         if (typeof d.cards === "number" && d.cards > 0) lines.push(muted(`  +${d.cards} proactive memor${d.cards === 1 ? "y" : "ies"}`));
         if (!lines.length) lines = [muted(clean(raw, 200) || "Updated intent stack")];
         if (expanded && raw) lines.push(...raw.split("\n").slice(0, 40).map((l) => muted(clean(l, 300))));

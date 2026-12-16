@@ -25,7 +25,7 @@ describe("write path (§6.3)", () => {
     write(repo, "src/auth/tokenCache.ts", "export class TokenCache {\n  async refresh() {\n    if (!this.pending) this.pending = fetchToken()\n    return this.pending;\n  }\n}\n");
     commitAll(repo);
     const w = world({ cwd: repo });
-    w.decision.on("write.route", route("project_shared", "hint"));
+    w.decision.on("write.route", route("project", "hint"));
     const writer = new MemoryWriter(w);
     const [r] = await writer.write([
       {
@@ -38,7 +38,7 @@ describe("write path (§6.3)", () => {
         sourceTexts: ["    if (!this.pending) this.pending = fetchToken()\n    return this.pending;"],
       },
     ]);
-    expect(r).toMatchObject({ status: "created", scope: "shared", urgency: "hint", sensitivity: "normal" });
+    expect(r).toMatchObject({ status: "created", scope: "project", urgency: "hint", sensitivity: "normal" });
     const n = w.graph.get(r!.id!)!.node;
     expect(n.layer).toBe("short");
     expect(n.pinned).toBe(false);
@@ -48,12 +48,13 @@ describe("write path (§6.3)", () => {
     expect(n.signature).toEqual(expect.arrayContaining(["pending", "src/auth/tokenCache.ts", "TokenCache.refresh"]));
     expect(n.title.split(/\s+/).length).toBeLessThanOrEqual(15);
     // the repo path in the signature became an `about` anchor, upgraded to a symbol anchor
-    expect(w.paths.displayAnchors({ scope: "shared", node: n }).map((a) => [a.anchor.kind, a.anchor.role, a.at])).toEqual([["symbol", "about", "src/auth/tokenCache.ts#TokenCache.refresh"]]);
+    expect(w.paths.displayAnchors({ scope: "project", node: n }).map((a) => [a.anchor.kind, a.anchor.role, a.at])).toEqual([["symbol", "about", "src/auth/tokenCache.ts#TokenCache.refresh"]]);
     expect(n.provenance).toMatchObject({ actor: "actor-test", sessionId: "sess-test" });
-    // shared writes are held in the journal until the flush, then land in the repo
+    // project memories never land in the repo
     expect(treeContains(repo, "single-flight")).toEqual([]);
     w.graph.flush();
-    expect(treeContains(join(repo, ".pi"), "single-flight").length).toBe(1);
+    expect(treeContains(join(repo, ".pi"), "single-flight")).toEqual([]);
+    expect(treeContains(w.graph.handle("project").store.dir, "single-flight").length).toBe(1);
     w.close();
   });
 
@@ -62,12 +63,12 @@ describe("write path (§6.3)", () => {
     const w = world({ cwd: repo });
     const writer = new MemoryWriter(w);
     const probs: Record<string, Record<string, number>> = {
-      "worth nothing at all": { discard: 0.7, project_personal: 0.3 },
-      "team convention about commits": { project_shared: 0.9, global: 0.05 },
-      "almost shared but not confident": { project_shared: 0.8, project_personal: 0.2 },
-      "user likes terse answers everywhere": { global: 0.8, project_personal: 0.2 },
-      "global-looking but names src/app/main.ts": { global: 0.8, project_personal: 0.2 },
-      "shared-looking but sensitive": { project_shared: 0.95 },
+      "worth nothing at all": { discard: 0.7, project: 0.3 },
+      "team convention about commits": { project: 0.9, global: 0.05 },
+      "almost shared but not confident": { project: 0.8 },
+      "user likes terse answers everywhere": { global: 0.8, project: 0.2 },
+      "global-looking but names src/app/main.ts": { global: 0.8, project: 0.2 },
+      "shared-looking but sensitive": { project: 0.95 },
     };
     w.decision.on("write.route", (ev, qs) => {
       const out: Record<string, number | Record<string, number>> = {};
@@ -82,28 +83,28 @@ describe("write path (§6.3)", () => {
     const res = await writer.write(Object.keys(probs).map((text) => ({ text, origin: "harvest" as const })));
     expect(res.map((r) => [r.status, r.scope])).toEqual([
       ["discarded", undefined],
-      ["created", "shared"],
-      ["created", "personal"],
+      ["created", "project"],
+      ["created", "project"],
       ["created", "global"],
-      ["created", "personal"], // repo paths never go global
-      ["created", "personal"], // P(sensitive) ≥ 0.2 blocks shared
+      ["created", "project"], // repo paths never go global
+      ["created", "project"], // sensitive project note
     ]);
     expect(res[5]!.sensitivity).toBe("personal");
     // one decision request covered the whole batch
     expect(w.decision.sites().filter((s) => s === "write.route").length).toBe(1);
-    // episodes stay personal unless the shared rule fires
+    // episodes stay project-specific
     w.decision.on("write.route", route("global"));
     const [ep] = await writer.write([{ text: "Fixed the flaky checkout test by awaiting navigation.", kind: "episode", origin: "harvest" }]);
-    expect(ep!.scope).toBe("personal");
-    // uncalibrated answers face the stricter shared threshold (0.95)
+    expect(ep!.scope).toBe("project");
+    // uncalibrated answers still route to project
     w.decision.isCalibrated = false;
-    w.decision.on("write.route", (_e, qs) => Object.fromEntries(qs.map((q): [string, number | Record<string, number>] => [q.name, q.name.startsWith("scope.") ? { project_shared: 0.9 } : q.name.startsWith("urgency.") ? { caption: 0.9 } : 0.0])));
+    w.decision.on("write.route", (_e, qs) => Object.fromEntries(qs.map((q): [string, number | Record<string, number>] => [q.name, q.name.startsWith("scope.") ? { project: 0.9 } : q.name.startsWith("urgency.") ? { caption: 0.9 } : 0.0])));
     const [unc] = await writer.write([{ text: "emulated answers are held to a higher bar", origin: "harvest" }]);
-    expect(unc!.scope).toBe("personal");
+    expect(unc!.scope).toBe("project");
     w.close();
   });
 
-  it("falls back to Project Personal, and to Global outside any project, without a decision model", async () => {
+  it("falls back to Project, and to Global outside any project, without a decision model", async () => {
     const repo = initRepo();
     const decision = new FakeDecision();
     decision.isAvailable = false;
@@ -114,34 +115,34 @@ describe("write path (§6.3)", () => {
       { text: "The staging database lives at db.internal port 5433.", origin: "harvest" },
       { text: "We fixed the build.", kind: "episode", origin: "harvest" },
     ]);
-    expect([a!.scope, b!.scope, c!.scope]).toEqual(["personal", "personal", "personal"]);
+    expect([a!.scope, b!.scope, c!.scope]).toEqual(["project", "project", "project"]);
     expect([a!.urgency, b!.urgency, c!.urgency]).toEqual(["hint", "caption", "passive"]); // fail-safe urgency
     expect(w.graph.get(a!.id!)!.node.urgencyBy).toBe("default");
     w.close();
   });
 
-  it("redacts secrets in every scope and never routes personal-sensitivity memories to shared", async () => {
+  it("redacts secrets in every scope and preserves sensitivity", async () => {
     const repo = initRepo();
     const w = world({ cwd: repo });
-    w.decision.on("write.route", route("project_shared"));
+    w.decision.on("write.route", route("project"));
     const writer = new MemoryWriter(w);
     const key = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
     const [r, named, titleSecret, evSecret] = await writer.write([
       { text: `The deploy token is ${key}; rotate it monthly.`, origin: "harvest", evidence: [{ quote: `token: "${key}"`, source: { type: "session", ref: "x" } }] },
-      { text: `CI uses ${key} for publishing.`, origin: "explicit", scope: "shared" },
-      { title: "Contact alice@acme.io about deploy", text: "Deployments run on Tuesdays.", origin: "explicit", scope: "shared" },
-      { text: "Rotate the CI token monthly.", origin: "explicit", scope: "shared", evidence: [{ quote: `export TOKEN=${key}`, source: { type: "session", ref: "x" } }] },
+      { text: `CI uses ${key} for publishing.`, origin: "explicit", scope: "project" },
+      { title: "Contact alice@acme.io about deploy", text: "Deployments run on Tuesdays.", origin: "explicit", scope: "project" },
+      { text: "Rotate the CI token monthly.", origin: "explicit", scope: "project", evidence: [{ quote: `export TOKEN=${key}`, source: { type: "session", ref: "x" } }] },
     ]);
-    expect(r).toMatchObject({ status: "created", scope: "personal", redacted: true, sensitivity: "personal" });
-    expect(named).toMatchObject({ status: "created", scope: "personal", reroutedFrom: "shared" });
-    expect(titleSecret).toMatchObject({ status: "created", scope: "personal", reroutedFrom: "shared", sensitivity: "personal" });
-    expect(evSecret).toMatchObject({ status: "created", scope: "personal", reroutedFrom: "shared", redacted: true, sensitivity: "personal" });
-    // Missing/refused sensitivity answer must fail closed (never auto-route to shared).
+    expect(r).toMatchObject({ status: "created", scope: "project", redacted: true, sensitivity: "personal" });
+    expect(named).toMatchObject({ status: "created", scope: "project" });
+    expect(titleSecret).toMatchObject({ status: "created", scope: "project", sensitivity: "personal" });
+    expect(evSecret).toMatchObject({ status: "created", scope: "project", redacted: true, sensitivity: "personal" });
+    // A missing sensitivity verdict still stores locally.
     w.decision.on("write.route", (_e, qs) =>
-      Object.fromEntries(qs.filter((q) => !q.name.startsWith("sensitive.")).map((q): [string, Record<string, number>] => [q.name, q.name.startsWith("scope.") ? { project_shared: 0.99 } : { caption: 0.9 }])),
+      Object.fromEntries(qs.filter((q) => !q.name.startsWith("sensitive.")).map((q): [string, Record<string, number>] => [q.name, q.name.startsWith("scope.") ? { project: 0.99 } : { caption: 0.9 }])),
     );
     const [missingSens] = await writer.write([{ text: "Team convention without sensitivity verdict.", origin: "harvest" }]);
-    expect(missingSens).toMatchObject({ status: "created", scope: "personal" });
+    expect(missingSens).toMatchObject({ status: "created", scope: "project" });
     const n = w.graph.get(r!.id!)!.node;
     expect(n.text).toContain("[secret:redacted]");
     expect(n.text).not.toContain(key);
@@ -158,22 +159,22 @@ describe("write path (§6.3)", () => {
     const w = world({ cwd: repo });
     const writer = new MemoryWriter(w);
     const [r] = await writer.write([
-      { text: "Never run `prisma migrate reset`; the dev database is shared.", kind: "rule", severity: "must", origin: "explicit", scope: "shared", urgency: "immediate", commands: ["prisma migrate reset*", "pnpm  prisma migrate reset*"], paths: ["packages/api/prisma/schema.prisma", "packages/api/migrations/**"] },
+      { text: "Never run `prisma migrate reset`; the dev database is shared.", kind: "rule", severity: "must", origin: "explicit", scope: "project", urgency: "immediate", commands: ["prisma migrate reset*", "pnpm  prisma migrate reset*"], paths: ["packages/api/prisma/schema.prisma", "packages/api/migrations/**"] },
     ]);
     expect(w.decision.sites()).toEqual([]); // nothing left to ask
     const n = w.graph.get(r!.id!)!.node;
-    expect(r).toMatchObject({ scope: "shared", urgency: "immediate" });
+    expect(r).toMatchObject({ scope: "project", urgency: "immediate" });
     // unpinned explicit memories start in the short-term layer, at 0.8, and have to earn the long-term one
     expect(n).toMatchObject({ layer: "short", pinned: false, urgencyBy: "agent", severity: "must" });
     expect(strengthAt(n, w.clock())).toBeCloseTo(0.8);
     expect(n.triggers).toEqual({ on: ["command"], commands: ["prisma migrate reset*", "pnpm prisma migrate reset*"] });
     expect(n.anchors.map((a) => `${a.kind}:${a.role}`).sort()).toEqual(["file:applies", "glob:applies"]);
     // `immediate` needs a trigger: without one it is capped at hint
-    const [capped] = await writer.write([{ text: "Be careful around the billing module in general.", kind: "rule", origin: "explicit", scope: "personal", urgency: "immediate" }]);
+    const [capped] = await writer.write([{ text: "Be careful around the billing module in general.", kind: "rule", origin: "explicit", scope: "project", urgency: "immediate" }]);
     expect(capped!.urgency).toBe("hint");
     // only urgency is asked when the scope is given
     w.decision.on("write.route", route("global", "passive"));
-    await writer.write([{ text: "The office wifi is slow on Fridays.", origin: "explicit", scope: "personal" }]);
+    await writer.write([{ text: "The office wifi is slow on Fridays.", origin: "explicit", scope: "project" }]);
     expect(w.decision.calls.at(-1)!.questions.map((q) => q.name)).toEqual(["urgency.c0"]);
     // a pinned memory starts in the long-term layer at full strength and never decays
     const [pinned] = await writer.write([{ text: "Always answer in British English.", kind: "preference", origin: "explicit", scope: "global", urgency: "hint", pin: true }]);
@@ -189,7 +190,7 @@ describe("write path (§6.3)", () => {
       const repo = initRepo();
       const w = world({ cwd: repo, embeddings });
       if (embeddings === "both") await w.sim.calibrate();
-      w.decision.on("write.route", route("project_personal"));
+      w.decision.on("write.route", route("project"));
       const writer = new MemoryWriter(w);
       const [first] = await writer.write([{ text: "Run `pnpm db:generate` after editing prisma/schema.prisma.", kind: "procedure", origin: "harvest", evidence: [{ quote: "pnpm db:generate", source: { type: "tool", ref: "bash" } }] }]);
       w.now.t += 86_400_000;
@@ -205,9 +206,9 @@ describe("write path (§6.3)", () => {
       const [other] = await writer.write([{ text: "Run `pnpm db:generate` after editing prisma/schema.prisma.", kind: "episode", origin: "harvest", skipConflicts: true }]);
       expect(other!.status).toBe("created");
       // a dormant node revives on an exact content match
-      w.graph.sd("personal").patchNode(first!.id!, { status: "dormant", statusReason: "forgetting" });
-      w.graph.commit("personal");
-      w.graph.syncIndex("personal");
+      w.graph.sd("project").patchNode(first!.id!, { status: "dormant", statusReason: "forgetting" });
+      w.graph.commit("project");
+      w.graph.syncIndex("project");
       const [third] = await writer.write([{ text: "Run `pnpm db:generate` after editing prisma/schema.prisma.", kind: "procedure", origin: "harvest" }]);
       expect(third).toMatchObject({ status: "merged", id: first!.id });
       expect(w.graph.get(first!.id!)!.node.status).toBe("active");
@@ -218,7 +219,7 @@ describe("write path (§6.3)", () => {
   it("resolves conflicts by class: supersede, contradict, subsume, subsumed, compatible", async () => {
     const repo = initRepo();
     const w = world({ cwd: repo, embeddings: "dense" });
-    w.decision.on("write.route", route("project_personal"));
+    w.decision.on("write.route", route("project"));
     const writer = new MemoryWriter(w);
     const rel = (kind: string, newer = 0.1) => w.decision.on("write.conflict", (_e, qs) => Object.fromEntries(qs.map((q): [string, number | Record<string, number>] => [q.name, q.name.startsWith("rel.") ? { [kind]: 0.9 } : q.name.startsWith("newer.") ? newer : 0.0])));
     const add = async (text: string, extra = {}) => (await writer.write([{ text, origin: "harvest", ...extra }]))[0]!;
@@ -275,34 +276,51 @@ describe("write path (§6.3)", () => {
     w.close();
   });
 
+  it("does not absorb private project evidence into global memory even when the judge requests a merge", async () => {
+    const w = world({ cwd: initRepo(), embeddings: "none" });
+    const writer = new MemoryWriter(w);
+    const [local] = await writer.write([{
+      text: "Deploys to staging need the VPN profile connected.", origin: "explicit", scope: "project",
+      evidence: [{ quote: "Contact alex@sample.invalid", source: { type: "file", ref: "internal.md" } }],
+    }]);
+    w.decision.on("write.conflict", (_e, qs) => Object.fromEntries(qs.map((q) => [q.name, q.name.startsWith("rel.") ? { subsumes: 0.99 } : 0])));
+    w.aux.on("write.merge", () => ({ title: "Combined", text: "Merged private note" }));
+    const [broad] = await writer.write([{ text: "Deploys to staging and production need the VPN connected.", origin: "explicit", scope: "global" }]);
+    expect(w.decision.sites()).toContain("write.conflict");
+    expect(w.graph.get(local!.id!)!.node).toMatchObject({ status: "active", sensitivity: "personal" });
+    expect(w.graph.get(broad!.id!)!.node).toMatchObject({ evidence: [], sensitivity: "normal" });
+    expect(JSON.stringify(w.graph.all(["global"]))).not.toContain("sample.invalid");
+    w.close();
+  });
+
   it("never mutates a broader scope from a narrower one", async () => {
     const repo = initRepo();
     const w = world({ cwd: repo, embeddings: "dense" });
     const writer = new MemoryWriter(w);
-    const [shared] = await writer.write([{ text: "The API server listens on port 3000 in development.", origin: "explicit", scope: "shared", urgency: "caption" }]);
+    const [shared] = await writer.write([{ text: "The API server listens on port 3000 in development.", origin: "explicit", scope: "global", urgency: "caption" }]);
     w.decision.on("write.conflict", (_e, qs) => Object.fromEntries(qs.map((q): [string, number | Record<string, number>] => [q.name, q.name.startsWith("rel.") ? { contradictory: 0.9 } : 0.95])));
-    const [mine] = await writer.write([{ text: "The API server listens on port 3055 in development here.", origin: "explicit", scope: "personal", urgency: "caption" }]);
+    const [mine] = await writer.write([{ text: "The API server listens on port 3055 in development here.", origin: "explicit", scope: "project", urgency: "caption" }]);
     expect(mine).toMatchObject({ status: "created", superseded: [shared!.id] });
     const sharedNode = w.graph.get(shared!.id!)!.node;
     expect(sharedNode.validTo).toBeUndefined();
     expect(sharedNode.strength.events).toEqual([]);
-    // the edge lives in the personal document, pointing outward
-    expect(w.graph.sd("shared").allEdges()).toEqual([]);
-    expect(w.graph.sd("personal").allEdges().map((e) => [e.rel, e.dstScope])).toEqual([["supersedes", "shared"]]);
-    // on this machine the personal fact wins in retrieval
-    expect((await new Retriever(w).retrieve("API server port")).map((h) => h.ref.scope)).toEqual(["personal"]);
+    // the edge lives in the project document, pointing outward
+    expect(w.graph.sd("global").allEdges()).toEqual([]);
+    expect(w.graph.sd("project").allEdges().map((e) => [e.rel, e.dstScope])).toEqual([["supersedes", "global"]]);
+    // in this project the local fact wins in retrieval
+    expect((await new Retriever(w).retrieve("API server port")).map((h) => h.ref.scope)).toEqual(["project"]);
     w.close();
   });
 
   it("links episodes and their knowledge, and honours Palim's supersedes hint", async () => {
     const repo = initRepo();
     const w = world({ cwd: repo });
-    w.decision.on("write.route", route("project_personal"));
+    w.decision.on("write.route", route("project"));
     const writer = new MemoryWriter(w);
     const [e1] = await writer.write([{ text: "Investigated the login timeout; root cause was a missing index on sessions.user_id.", kind: "episode", origin: "harvest" }]);
-    const [e2] = await writer.write([{ text: "Added the index and verified p95 login latency dropped to 40 ms.", kind: "episode", origin: "harvest", after: { scope: "personal", id: e1!.id! } }]);
-    const [k] = await writer.write([{ text: "sessions.user_id needs an index; without it login queries scan the table.", origin: "harvest", evaluation: "good", episode: { scope: "personal", id: e2!.id! } }]);
-    const edges = w.graph.sd("personal").allEdges().map((e) => `${e.src} ${e.rel} ${e.dst}`).sort();
+    const [e2] = await writer.write([{ text: "Added the index and verified p95 login latency dropped to 40 ms.", kind: "episode", origin: "harvest", after: { scope: "project", id: e1!.id! } }]);
+    const [k] = await writer.write([{ text: "sessions.user_id needs an index; without it login queries scan the table.", origin: "harvest", evaluation: "good", episode: { scope: "project", id: e2!.id! } }]);
+    const edges = w.graph.sd("project").allEdges().map((e) => `${e.src} ${e.rel} ${e.dst}`).sort();
     expect(edges).toEqual([`${e1!.id} precedes ${e2!.id}`, `${k!.id} derived-from ${e2!.id}`].sort());
     expect(w.graph.get(k!.id!)!.node.evaluation).toBe("good");
     const [old] = await writer.write([{ text: "The cache TTL for feature flags is 30 seconds.", origin: "harvest" }]);
@@ -312,17 +330,14 @@ describe("write path (§6.3)", () => {
     w.close();
   });
 
-  it("hides the shared scope in an untrusted project and outside a project", async () => {
+  it("uses only local data in an untrusted project", async () => {
     const repo = initRepo();
     const w = world({ cwd: repo });
-    const [s] = await new MemoryWriter(w).write([{ text: "Shared architecture fact about the queue.", origin: "explicit", scope: "shared", urgency: "caption" }]);
+    const [s] = await new MemoryWriter(w).write([{ text: "Shared architecture fact about the queue.", origin: "explicit", scope: "project", urgency: "caption" }]);
     w.graph.flush();
     const untrusted = w.reopen({ trusted: false });
-    expect(untrusted.graph.visible()).toEqual(["personal", "global"]);
-    expect(untrusted.graph.get(s!.id!)).toBeNull();
-    expect(untrusted.graph.sharedHidden).toMatch(/not trusted/);
-    const [rerouted] = await new MemoryWriter(untrusted).write([{ text: "Wanted shared, but the project is untrusted.", origin: "explicit", scope: "shared", urgency: "caption" }]);
-    expect(rerouted).toMatchObject({ scope: "personal", reroutedFrom: "shared" });
+    expect(untrusted.graph.visible()).toEqual(["project", "global"]);
+    expect(untrusted.graph.get(s!.id!)?.scope).toBe("project");
     untrusted.close();
     writeFileSync(join(repo, "marker"), "x");
   });
@@ -331,12 +346,12 @@ describe("write path (§6.3)", () => {
     const repo = initRepo();
     const w = world({ cwd: repo, embeddings: "dense" });
     const writer = new MemoryWriter(w);
-    const [first] = await writer.write([{ text: "The staging database runs on port 5432 with TLS required.", kind: "fact", origin: "explicit", scope: "personal", urgency: "hint" }]);
+    const [first] = await writer.write([{ text: "The staging database runs on port 5432 with TLS required.", kind: "fact", origin: "explicit", scope: "project", urgency: "hint" }]);
     w.decision.on("write.conflict", (_e, qs) =>
       Object.fromEntries(qs.map((q): [string, number | Record<string, number>] => [q.name, q.name.startsWith("same.") ? 0.1 : { unrelated: 0.9 }])),
     );
     // Nearly identical wording crosses the dense dedup threshold, but the judge says they differ.
-    const [second] = await writer.write([{ text: "The staging database runs on port 5433 with TLS required.", kind: "fact", origin: "explicit", scope: "personal", urgency: "hint" }]);
+    const [second] = await writer.write([{ text: "The staging database runs on port 5433 with TLS required.", kind: "fact", origin: "explicit", scope: "project", urgency: "hint" }]);
     expect(second!.status).toBe("created");
     expect(second!.id).not.toBe(first!.id);
     expect(w.graph.get(second!.id!)!.node.text).toContain("5433");

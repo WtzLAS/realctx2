@@ -101,7 +101,7 @@ async function rig(o: { home?: string; repo?: string; conversationId?: string; e
   const output = new PassThrough();
   const conversationId = o.conversationId ?? `agy-conv-${++seq}`;
   const transcript = new AgyTranscript(tmp("agy-transcripts-"), conversationId);
-  const cfg = testConfig({ storage: { gitLfs: "off" }, ...((o.cfg as object) ?? {}) });
+  const cfg = testConfig({ ...((o.cfg as object) ?? {}) });
   const server = new AgyServer({
     input,
     output,
@@ -238,8 +238,8 @@ describe("Antigravity (agy) transcript & path events", () => {
     const ins = new Instructions(w, new MemoryWriter(w));
     const discovered = ins.discover();
     const found = discovered.map((f) => ({ display: f.display, type: f.type, scope: f.scope }));
-    expect(found).toContainEqual({ display: "GEMINI.md", type: "agents", scope: "shared" });
-    expect(found).toContainEqual({ display: ".agents/rules/db.md", type: "rules", scope: "shared" });
+    expect(found).toContainEqual({ display: "GEMINI.md", type: "agents", scope: "project" });
+    expect(found).toContainEqual({ display: ".agents/rules/db.md", type: "rules", scope: "project" });
     const parsed = parseInstructionFile(readFileSync(join(repo, "GEMINI.md"), "utf8"));
     expect(parsed.imports.map((i) => i.target)).toEqual(["./docs/db.md"]);
     w.close();
@@ -291,7 +291,7 @@ describe("Antigravity (agy) memory-only MCP server & hooks", () => {
           text: "Never edit files in src/db/generated.",
           kind: "rule",
           severity: "must",
-          scope: "shared",
+          scope: "project",
           urgency: "immediate",
           paths: ["src/db/generated"],
         },
@@ -304,7 +304,7 @@ describe("Antigravity (agy) memory-only MCP server & hooks", () => {
         arguments: {
           text: "users table uses soft deletes via deletedAt.",
           kind: "fact",
-          scope: "shared",
+          scope: "project",
           urgency: "hint",
           paths: ["src/db/schema.ts"],
         },
@@ -340,7 +340,7 @@ describe("Antigravity (agy) memory-only MCP server & hooks", () => {
           text: "Keep README.md short.",
           kind: "rule",
           severity: "should",
-          scope: "shared",
+          scope: "project",
           urgency: "hint",
           paths: ["README.md"],
         },
@@ -380,7 +380,7 @@ describe("Antigravity (agy) memory-only MCP server & hooks", () => {
         decision: new FakeDecision(),
         late: null,
         dense: null,
-        cfg: testConfig({ storage: { gitLfs: "off" } }),
+        cfg: testConfig(),
         loadSession: (s) => loadAnySession(r.layout, s),
       });
       await piHost.start();
@@ -575,7 +575,7 @@ describe("Antigravity (agy) aux runner & aux guard", () => {
       await parent.hook("SessionStart");
       const rem = await parent.mcp("tools/call", {
         name: "remember",
-        arguments: { text: "Generated client must stay untouched.", kind: "rule", severity: "must", scope: "shared", urgency: "immediate", paths: ["src/db/generated"] },
+        arguments: { text: "Generated client must stay untouched.", kind: "rule", severity: "must", scope: "project", urgency: "immediate", paths: ["src/db/generated"] },
       });
       const id = /\[m:([0-9a-z]{8})\]/.exec(rem.content[0].text)![1]!;
 

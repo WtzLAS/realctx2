@@ -12,7 +12,6 @@ import { Host } from "../src/core/host.ts";
 import { resolveProject } from "../src/core/project.ts";
 import { Telemetry } from "../src/core/telemetry.ts";
 import type { AuxTask, ToolDef } from "../src/core/types.ts";
-import { hookBlock } from "../src/commands/store.ts";
 import { parseWorkerArgs, runWorker } from "../src/worker/main.ts";
 import { tryLock } from "../src/util/fs.ts";
 import { FakeAux, FakeDecision } from "./helpers/fakes.ts";
@@ -35,7 +34,7 @@ async function hostRig(o: { repo?: string; home?: string; sessionId?: string; cf
   process.env.REALCTX2_NO_WORKER = "1";
   const now = { t: Date.now() };
   const layout = new Layout(home);
-  const host = new Host({ adapter: new FakeHarness(new FakeAux(), 2), cwd: repo, sessionId: o.sessionId ?? "sess-aux", trusted: true, layout, decision: new FakeDecision(), late: null, dense: null, cfg: testConfig({ context: { maxWindow: 32000 }, storage: { gitLfs: "off" }, ...((o.cfg as object) ?? {}) }), clock: () => new Date(now.t), random: () => 0.99 });
+  const host = new Host({ adapter: new FakeHarness(new FakeAux(), 2), cwd: repo, sessionId: o.sessionId ?? "sess-aux", trusted: true, layout, decision: new FakeDecision(), late: null, dense: null, cfg: testConfig({ context: { maxWindow: 32000 }, ...((o.cfg as object) ?? {}) }), clock: () => new Date(now.t), random: () => 0.99 });
   await host.start();
   const tools = Object.fromEntries(host.tools().map((t) => [t.key, t])) as Record<string, ToolDef>;
   return { host, repo, home, layout, tools, now };
@@ -159,7 +158,7 @@ describe("aux session plumbing (§9.3)", () => {
 describe("the bash guard for aux sessions (§9.3.2)", () => {
   it("blocks the deny list, writes outside the repository, and edits under an immediate rule", async () => {
     const r = await hostRig();
-    const rule = idOf((await r.tools.remember!.execute({ text: "Never edit files in src/db/generated; they are regenerated.", kind: "rule", severity: "must", urgency: "immediate", scope: "personal", paths: ["src/db/generated/"] }, {})).text);
+    const rule = idOf((await r.tools.remember!.execute({ text: "Never edit files in src/db/generated; they are regenerated.", kind: "rule", severity: "must", urgency: "immediate", scope: "project", paths: ["src/db/generated/"] }, {})).text);
     const cfg = r.host.cfg;
     const check = (command: string, over: Partial<Parameters<typeof checkAuxBash>[1]> = {}) => checkAuxBash(command, { cfg, cwd: r.repo, root: r.repo, memory: r.host.memory, ...over });
     // read-only commands pass
@@ -221,7 +220,7 @@ describe("aux sessions in pi (§9.3.3)", () => {
     const telemetry = new Telemetry(new Layout(o.home ?? join(tmp("realctx2-home-"), "realctx2")), false);
     const blocked: string[] = [];
     const changed: string[][] = [];
-    const memory = { noteAuxBlocked: (_r: string, c: string, why: string) => void blocked.push(`${c} :: ${why}`), noteAuxChanges: (_r: string, files: string[]) => void changed.push(files), paths: { rel: () => null }, delivery: { gate: () => null } };
+    const memory = { noteAuxBlocked: (_r: string, c: string, why: string) => void blocked.push(`${c} :: ${why}`), noteAuxChanges: (_r: string, files: string[]) => void changed.push(files), projects: { eventPath: () => null, gate: () => null } };
     const r = new PiAuxRunner(
       cfg,
       {
@@ -393,8 +392,8 @@ describe("the model-free worker (§6.6.8, §7.11)", () => {
 
   it("flushes, runs hygiene and drops sessions whose files are gone; one worker per project", async () => {
     const r = await hostRig({ sessionId: "sess-w1" });
-    const kept = idOf((await r.tools.remember!.execute({ text: "Deployments happen on Tuesdays.", scope: "personal", urgency: "passive" }, {})).text);
-    const old = idOf((await r.tools.remember!.execute({ text: "The scratch branch is called wip-2031.", scope: "personal", urgency: "passive", layer: "short" }, {})).text);
+    const kept = idOf((await r.tools.remember!.execute({ text: "Deployments happen on Tuesdays.", scope: "project", urgency: "passive" }, {})).text);
+    const old = idOf((await r.tools.remember!.execute({ text: "The scratch branch is called wip-2031.", scope: "project", urgency: "passive", layer: "short" }, {})).text);
     await r.host.shutdown({ spawnWorker: false });
     const key = resolveProject(r.repo).projectKey!;
     // wrong project: the worker does nothing
@@ -405,8 +404,8 @@ describe("the model-free worker (§6.6.8, §7.11)", () => {
     lock.release();
     const report = await runWorker({ cwd: r.repo, project: key, trusted: true, layout: r.layout, embed: false });
     expect(report.ran).toBe(true);
-    expect(report.hygiene!.map((h) => h.scope).sort()).toEqual(["global", "personal", "shared"]);
-    // a project without shared memory gets no shared store from maintenance
+    expect(report.hygiene!.map((h) => h.scope).sort()).toEqual(["global", "project"]);
+    // maintenance never writes into a checkout
     expect(git(r.repo, "status", "--porcelain")).toBe("");
     expect(existsSync(join(r.repo, ".pi"))).toBe(false);
     expect(report.reconciled).toEqual({ moved: 0, deleted: 0 });
@@ -422,9 +421,9 @@ describe("the model-free worker (§6.6.8, §7.11)", () => {
     await again.host.shutdown({ spawnWorker: false });
   });
 
-  it("as a pre-commit hook, flushes buffered shared counters into the commit; other hooks refresh the index", async () => {
+  it("keeps all counters locally; old Git hooks do not stage files", async () => {
     const r = await hostRig({ sessionId: "sess-h1" });
-    const fact = idOf((await r.tools.remember!.execute({ text: "users rows are soft-deleted via deletedAt.", scope: "shared", urgency: "passive", paths: ["src/db/schema.ts"] }, {})).text);
+    const fact = idOf((await r.tools.remember!.execute({ text: "users rows are soft-deleted via deletedAt.", scope: "project", urgency: "passive", paths: ["src/db/schema.ts"] }, {})).text);
     await r.host.shutdown({ spawnWorker: false });
     commitAll(r.repo, "shared memory");
     expect(git(r.repo, "status", "--porcelain")).toBe("");
@@ -433,9 +432,9 @@ describe("the model-free worker (§6.6.8, §7.11)", () => {
     expect((await reader.tools.search!.execute({ query: "soft-deleted users rows" }, {})).text).toContain(`[m:${fact}]`);
     await reader.host.shutdown({ spawnWorker: false });
     expect(git(r.repo, "status", "--porcelain")).toBe("");
-    // the session-end worker opens the store as a new process would: the counters stay buffered
+    // the session-end worker opens the store as a new process would: the counters stay local
     const idle = await runWorker({ cwd: r.repo, trusted: true, layout: r.layout, embed: false });
-    expect(idle).toMatchObject({ ran: true, flushed: 0 });
+    expect(idle.ran).toBe(true);
     expect(git(r.repo, "status", "--porcelain")).toBe("");
     // and so they do through another read-only session and its worker
     const second = await hostRig({ repo: r.repo, home: r.home, sessionId: "sess-h2b" });
@@ -443,51 +442,31 @@ describe("the model-free worker (§6.6.8, §7.11)", () => {
     await second.host.shutdown({ spawnWorker: false });
     await runWorker({ cwd: r.repo, trusted: true, layout: r.layout, embed: false });
     expect(git(r.repo, "status", "--porcelain")).toBe("");
-    // pre-commit: the buffered deltas become an update file, staged with the commit
     const pre = await runWorker({ cwd: r.repo, hook: "pre-commit", layout: r.layout });
-    expect(pre).toMatchObject({ ran: true, flushed: 1, staged: true });
-    expect(git(r.repo, "status", "--porcelain")).toMatch(/^A {2}\.pi\/realctx2\/updates\/.+\.loro$/);
-    commitAll(r.repo, "code and memory");
-    // nothing pending: nothing written
-    expect(await runWorker({ cwd: r.repo, hook: "pre-commit", layout: r.layout })).toMatchObject({ ran: true, flushed: 0 });
     expect(git(r.repo, "status", "--porcelain")).toBe("");
-    // post-merge: index refresh and the compaction check
-    expect(await runWorker({ cwd: r.repo, hook: "post-merge", layout: r.layout })).toEqual({ ran: true, compacted: [] });
-    // a repository without a shared store
-    const bare = initRepo();
-    expect(await runWorker({ cwd: bare, hook: "pre-commit", layout: r.layout })).toEqual({ ran: true, flushed: 0 });
+    expect(pre.ran).toBe(false);
     // the counter arrived
     const after = await hostRig({ repo: r.repo, home: r.home, sessionId: "sess-h3" });
     expect(after.host.memory!.graph.get(fact)!.node.counters).toMatchObject({ retrieved: 1, expanded: 1 });
     await after.host.shutdown({ spawnWorker: false });
   });
 
-  it("runs from the built bin, detached from any session, and from the installed git hook", async () => {
+  it("runs from the built bin, detached from any session, without Git hooks", async () => {
     const bin = join(process.cwd(), "bin", "realctx2-worker.js");
     if (!existsSync(join(process.cwd(), "dist", "worker", "main.js"))) return; // needs `npm run build`
     const r = await hostRig({ sessionId: "sess-b1" });
-    const fact = idOf((await r.tools.remember!.execute({ text: "Release notes go in docs/CHANGELOG.md.", scope: "shared", urgency: "passive" }, {})).text);
+    const fact = idOf((await r.tools.remember!.execute({ text: "Release notes go in docs/CHANGELOG.md.", scope: "project", urgency: "passive" }, {})).text);
     await r.host.shutdown({ spawnWorker: false });
     commitAll(r.repo, "shared memory");
     const env = { ...process.env, REALCTX2_HOME: r.home };
     const out = await exec(process.execPath, [bin, "--cwd", r.repo, "--trusted", "--print"], { env, timeout: 60_000 });
     expect(JSON.parse(out.stdout)).toMatchObject({ ran: true, reconciled: { moved: 0, deleted: 0 } });
-    // the hook block calls the same bin and never fails the git operation
-    const block = hookBlock("pre-commit", bin, process.execPath);
-    expect(block).toContain("# >>> realctx2 >>>");
-    expect(block).toContain("--hook pre-commit");
-    expect(block).toMatch(/\|\| true/);
     const reader = await hostRig({ repo: r.repo, home: r.home, sessionId: "sess-b2" });
     await reader.tools.recall!.execute({ id: `m:${fact}` }, {});
-    const installed = [] as string[];
-    await reader.host.command().handler("git install-hooks", { hasUI: false, print: (t) => void installed.push(t), notify: () => undefined, confirm: async () => true });
     await reader.host.shutdown({ spawnWorker: false });
-    expect(installed.join("\n")).toContain("Installed hooks in");
-    expect(readFileSync(join(r.repo, ".git", "hooks", "pre-commit"), "utf8")).toContain("--hook pre-commit");
     write(r.repo, "src/new.ts", "export const x = 1;\n");
     git(r.repo, "add", "src/new.ts");
-    // the commit runs the hook
     await exec("git", ["commit", "-q", "-m", "code"], { cwd: r.repo, env: { ...env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com" }, timeout: 60_000 });
-    expect(git(r.repo, "show", "--name-only", "--format=", "HEAD").split("\n").sort()).toEqual([expect.stringMatching(/^\.pi\/realctx2\/updates\/.+\.loro$/), "src/new.ts"]);
+    expect(git(r.repo, "show", "--name-only", "--format=", "HEAD").split("\n").sort()).toEqual(["src/new.ts"]);
   });
 });

@@ -20,7 +20,7 @@ const { execFileSync } = require("node:child_process");
 const TIMEOUT_MS = { SessionStart: 25000, UserPromptSubmit: 25000, PreToolUse: 8000, PostToolUse: 12000, PostToolUseFailure: 8000, PostToolBatch: 25000, Stop: 25000, PreCompact: 25000, SessionEnd: 1000, command: 110000 };
 
 function runDir() {
-  const home = process.env.REALCTX2_HOME || path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"), "realctx2");
+  const home = process.env.REALCTX2_HOME || path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agents"), "realctx2");
   return path.join(home, "claude-code", "run");
 }
 

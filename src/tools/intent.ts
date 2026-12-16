@@ -4,12 +4,26 @@
  * path rules; closing an intent triggers background Precip consolidation.
  */
 import type { IntentOutcome, ToolCallContext, ToolResultPayload } from "../core/types.ts";
-import { outcomeWord } from "../context/render.ts";
-import type { IntentActionInput } from "../context/engine.ts";
+import { outcomeWord, queuedInOrder, renderQueued } from "../context/render.ts";
+import type { IntentActionInput, IntentSpec } from "../context/engine.ts";
 import { fail, int, ok, oneOf, str, type ToolEnv } from "./env.ts";
 
 const ACTIONS = ["open", "close", "shift", "update"] as const;
 const OUTCOMES: readonly IntentOutcome[] = ["success", "failure", "abandoned"];
+
+const PURPOSE_FIELDS = ["label", "done", "reason", "give_up"];
+
+function purpose(value: unknown, where: string): IntentSpec | string {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return `${where} must be an object with label and done.`;
+  const raw = value as Record<string, unknown>;
+  const label = str(raw.label);
+  const done = str(raw.done);
+  if (!label) return `${where} requires \`label\`: a short purpose (at most 12 words).`;
+  if (!done) return `${where} requires \`done\`: an observable condition that means this purpose is complete.`;
+  if (raw.reason !== undefined && typeof raw.reason !== "string") return `${where}.reason must be a string.`;
+  if (raw.give_up !== undefined && typeof raw.give_up !== "string") return `${where}.give_up must be a string.`;
+  return { label, done, reason: str(raw.reason), giveUp: str(raw.give_up) };
+}
 
 export async function runIntent(env: ToolEnv, raw: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolResultPayload> {
   if (ctx.aux) return fail("intent is not available to helper sessions.");
@@ -22,41 +36,28 @@ export async function runIntent(env: ToolEnv, raw: Record<string, unknown>, ctx:
   const outcome = raw.outcome !== undefined ? oneOf(raw.outcome, OUTCOMES) : undefined;
   if (raw.outcome !== undefined && !outcome) return fail(`outcome must be one of ${OUTCOMES.join(", ")}.`);
 
+  const count = raw.count !== undefined ? int(raw.count, 1, 1, 20) : undefined;
+  const all = raw.all === true;
   let input: IntentActionInput;
-  if (action === "open") {
-    const label = str(raw.label);
-    const done = str(raw.done);
-    if (!label) return fail("open requires `label`: a short purpose (at most 12 words).");
-    if (!done) return fail("open requires `done`: an observable condition that means this purpose is complete.");
-    input = {
-      action: "open",
-      label,
-      reason: typeof raw.reason === "string" ? raw.reason.trim() : undefined,
-      done,
-      giveUp: typeof raw.give_up === "string" ? raw.give_up.trim() : undefined,
-    };
+  if (raw.intents !== undefined) {
+    if (action !== "open") return fail('Only action "open" accepts `intents`.');
+    if (!Array.isArray(raw.intents) || !raw.intents.length) return fail("intents must be a non-empty array.");
+    if (PURPOSE_FIELDS.some((key) => raw[key] !== undefined)) return fail("Use either intents or top-level label, done, reason, give_up, not both.");
+    const intents: IntentSpec[] = [];
+    for (const [index, item] of raw.intents.entries()) {
+      const spec = purpose(item, `intents[${index}]`);
+      if (typeof spec === "string") return fail(spec);
+      const unknown = Object.keys(item).find((key) => !PURPOSE_FIELDS.includes(key));
+      if (unknown) return fail(`Unknown field intents[${index}].${unknown}.`);
+      intents.push(spec);
+    }
+    input = { action, intents };
+  } else if (action === "open" || action === "shift") {
+    const spec = purpose(raw, action);
+    if (typeof spec === "string") return fail(spec);
+    input = action === "open" ? { action, ...spec } : { action, ...spec, outcome, count, all };
   } else if (action === "close") {
-    input = {
-      action: "close",
-      outcome,
-      count: raw.count !== undefined ? int(raw.count, 1, 1, 20) : undefined,
-      all: raw.all === true,
-    };
-  } else if (action === "shift") {
-    const label = str(raw.label);
-    const done = str(raw.done);
-    if (!label) return fail("shift requires `label`: a short purpose (at most 12 words).");
-    if (!done) return fail("shift requires `done`: an observable condition that means this purpose is complete.");
-    input = {
-      action: "shift",
-      label,
-      reason: typeof raw.reason === "string" ? raw.reason.trim() : undefined,
-      done,
-      giveUp: typeof raw.give_up === "string" ? raw.give_up.trim() : undefined,
-      outcome,
-      count: raw.count !== undefined ? int(raw.count, 1, 1, 20) : undefined,
-      all: raw.all === true,
-    };
+    input = { action, outcome, count, all };
   } else {
     if (raw.label !== undefined && !str(raw.label)) return fail("label must be non-empty.");
     if (raw.done !== undefined && !str(raw.done)) return fail("done must be non-empty.");
@@ -79,7 +80,7 @@ export async function runIntent(env: ToolEnv, raw: Record<string, unknown>, ctx:
   }
   if (res.opened) {
     const parent = res.opened.parentId ? res.stack.find((i) => i.id === res.opened!.parentId)?.label : undefined;
-    lines.push(`Opened "${res.opened.label}"${parent ? ` (inside: ${parent})` : ""}.`);
+    lines.push(`${res.action === "close" ? "Next:" : "Opened"} "${res.opened.label}"${parent ? ` (inside: ${parent})` : ""}.`);
     if (res.opened.reason) lines.push(`Why: ${res.opened.reason}`);
     lines.push(`Done when: ${res.opened.success}`);
     if (res.opened.failure) lines.push(`Give up when: ${res.opened.failure}`);
@@ -92,7 +93,10 @@ export async function runIntent(env: ToolEnv, raw: Record<string, unknown>, ctx:
     const back = res.stack[res.stack.length - 1]!;
     lines.push(`Back to "${back.label}". Done when: ${back.success}`);
   }
-  lines.push(`Stack: ${res.stack.length ? res.stack.map((i) => `"${i.label}"`).join(" > ") : "(empty)"}`);
+  const active = res.stack.filter((i) => !i.queued);
+  const queued = queuedInOrder(res.stack);
+  lines.push(`Stack: ${active.length ? active.map((i) => `"${i.label}"`).join(" > ") : "(empty)"}`);
+  if (queued.length) lines.push(renderQueued(queued));
   if (res.cards) lines.push("", `Memory that may help:\n${res.cards}`);
   if (res.paths) lines.push("", res.paths);
 
@@ -100,6 +104,7 @@ export async function runIntent(env: ToolEnv, raw: Record<string, unknown>, ctx:
     action: res.action,
     closed: res.closed.map((c) => ({ id: c.intent.id, label: c.intent.label, outcome: outcomeWord(c.outcome) })),
     opened: res.opened ? { id: res.opened.id, label: res.opened.label, done: res.opened.success } : undefined,
+    queued: queued.map((i) => ({ id: i.id, label: i.label, done: i.success })),
     updated: res.updated ? { id: res.updated.id, label: res.updated.label, done: res.updated.success } : undefined,
     stack: res.stack.map((i) => i.label),
     cards: res.deliveries.filter((d) => d.channel === "proactive").length,

@@ -15,7 +15,7 @@ afterAll(cleanupTmp);
 const CODE = (name: string) => `export class ${name} {\n  private pending: Promise<string> | null = null;\n  async refresh() {\n    if (!this.pending) this.pending = fetchToken();\n    return this.pending;\n  }\n  clear() { this.pending = null; }\n}\n// ${"padding line to make fingerprints meaningful\n// ".repeat(8)}\n`;
 
 async function remember(w: World, text: string, over: Record<string, unknown> = {}): Promise<ScopedNode> {
-  const [r] = await new MemoryWriter(w).write([{ text, origin: "explicit", scope: "personal", urgency: "hint", skipConflicts: true, skipDedup: true, ...over }]);
+  const [r] = await new MemoryWriter(w).write([{ text, origin: "explicit", scope: "project", urgency: "hint", skipConflicts: true, skipDedup: true, ...over }]);
   return w.graph.get(r!.id!)!;
 }
 
@@ -42,13 +42,13 @@ describe("anchors (§6.8.1–§6.8.2)", () => {
     expect(pathsOf(w, m).sort()).toEqual(["packages/*/migrations/**", "src/auth/**", "src/auth/tokenCache.ts", "src/auth/tokenCache.ts#TokenCache.refresh"]); // paths outside the repo are not anchored
     expect(m.node.anchors.map((a) => a.kind).sort()).toEqual(["file", "glob", "subtree", "symbol"]);
     expect(m.node.anchors.find((a) => a.kind === "file")!.seenBlob).toBe(git(repo, "hash-object", "src/auth/tokenCache.ts"));
-    expect(w.graph.sd("personal").pathEntries().map((e) => e.path).sort()).toEqual(["src", "src/auth", "src/auth/tokenCache.ts"]);
+    expect(w.graph.sd("project").pathEntries().map((e) => e.path).sort()).toEqual(["src", "src/auth", "src/auth/tokenCache.ts"]);
     // the repo root is the root glob; the Global scope has no repository and uses globs only
     expect((await remember(w, "Root rule.", { kind: "rule", paths: ["."] })).node.anchors).toEqual([expect.objectContaining({ kind: "glob", glob: "**", role: "applies" })]);
     const g = await remember(w, "Go files use gofumpt.", { kind: "rule", scope: "global", paths: ["**/*.go", "src/auth/tokenCache.ts"] });
     expect(g.node.anchors.map((a) => [a.kind, a.glob]).sort()).toEqual([["glob", "**/*.go"], ["glob", "**/src/auth/tokenCache.ts"]]);
-    // separate trees per scope: a personal path never reaches the shared registry
-    expect(w.graph.sd("shared").pathEntries()).toEqual([]);
+    // separate trees per scope: project paths never reach the global registry
+    expect(w.graph.sd("global").pathEntries()).toEqual([]);
     expect(declaresSymbol(CODE("TokenCache"), "TokenCache.refresh")).toBe(true);
     expect(declaresSymbol(CODE("TokenCache"), "TokenCache.rotate")).toBe(false);
     expect(declaresSymbol("def refresh_token(self):\n    pass\n", "refresh_token")).toBe(true);
@@ -93,7 +93,7 @@ describe("tracking moves and deletions (§6.8.3–§6.8.4)", () => {
     expect(after.text).toContain("src/auth/tokenCache.ts");
     expect(after.contentHash).toBe(m.node.contentHash);
     expect(after.flags).toContain("reverify");
-    expect([...w.paths.reverifyQueue]).toEqual([`personal:${m.node.id}`]);
+    expect([...w.paths.reverifyQueue]).toEqual([`project:${m.node.id}`]);
     // cp does not move anchors, and rm marks the path absent without touching the memory
     const cp = analyzeCommand("cp src/auth/cache.ts src/auth/copy.ts && rm src/db/schema.ts", { cwd: repo });
     const schema = await remember(w, "Fact about the schema.", { paths: ["src/db/schema.ts"] });
@@ -101,7 +101,7 @@ describe("tracking moves and deletions (§6.8.3–§6.8.4)", () => {
     rmSync(join(repo, "src/db/schema.ts"));
     expect(w.paths.applyEffects(cp)).toEqual({ moved: 0, deleted: 1 });
     expect(pathsOf(w, m)).toEqual(["src/auth/cache.ts"]);
-    expect(w.graph.sd("personal").pathEntry(w.graph.sd("personal").findPath("src/db/schema.ts")!)!.data.status).toBe("absent");
+    expect(w.graph.sd("project").pathEntry(w.graph.sd("project").findPath("src/db/schema.ts")!)!.data.status).toBe("absent");
     expect(w.graph.get(schema.node.id)!.node.status).toBe("active");
     expect(w.paths.covering("src/db/schema.ts")).toEqual([]); // absent paths are not touched, so their cards do not appear
     w.close();
@@ -140,7 +140,7 @@ describe("tracking moves and deletions (§6.8.3–§6.8.4)", () => {
   it("writes nothing when the content is unchanged at a new commit, and still follows a later rename", async () => {
     const repo = repoWithFiles();
     let w = world({ cwd: repo });
-    const fact = await remember(w, "Schema fact.", { scope: "shared", paths: ["src/db/schema.ts"] });
+    const fact = await remember(w, "Schema fact.", { scope: "project", paths: ["src/db/schema.ts"] });
     w.graph.flush({ force: true });
     w.close();
     commitAll(repo, "shared memory");
@@ -152,7 +152,7 @@ describe("tracking moves and deletions (§6.8.3–§6.8.4)", () => {
       const report = w.paths.reconcile();
       expect(report.changed).toEqual([]);
       // a session that only looks leaves the shared store clean (§7.5)
-      expect(w.graph.sd("shared").dirty).toBe("none");
+      expect(w.graph.sd("project").dirty).toBe("none");
       w.graph.flush({ force: true });
       w.close();
       expect(git(repo, "status", "--porcelain")).toBe("");
@@ -163,7 +163,7 @@ describe("tracking moves and deletions (§6.8.3–§6.8.4)", () => {
     w = w.reopen();
     expect(w.paths.reconcile().moved.map((m) => `${m.from} → ${m.to}`)).toEqual(["src/db/schema.ts → src/db/tables.ts"]);
     expect(pathsOf(w, fact)).toEqual(["src/db/tables.ts"]);
-    expect(w.graph.sd("shared").dirty).toBe("substantive");
+    expect(w.graph.sd("project").dirty).toBe("substantive");
     // an edit is noticed at the next reconcile, and recorded once
     w.graph.flush({ force: true });
     w.close();
@@ -176,7 +176,7 @@ describe("tracking moves and deletions (§6.8.3–§6.8.4)", () => {
     w.close();
     w = w.reopen();
     expect(w.paths.reconcile().changed).toEqual([]);
-    expect(w.graph.sd("shared").dirty).toBe("none");
+    expect(w.graph.sd("project").dirty).toBe("none");
     w.close();
   });
 
@@ -224,7 +224,7 @@ describe("tracking moves and deletions (§6.8.3–§6.8.4)", () => {
     const fact = await remember(w, "Widget fact.", { paths: ["src/feature/widget.ts"] });
     const proc = await remember(w, "Widget procedure.", { kind: "procedure", paths: ["src/feature/"] });
     const both = await remember(w, "Fact about widget and schema.", { paths: ["src/feature/widget.ts", "src/db/schema.ts"] });
-    const [ingested] = await new MemoryWriter(w).write([{ text: "Never edit widget snapshots by hand.", kind: "rule", severity: "must", origin: "instructions", scope: "personal", urgency: "hint", paths: ["src/feature/"], source: { file: "src/feature/AGENTS.md", sha: "x", section: "Rules", lines: [1, 2] } }]);
+    const [ingested] = await new MemoryWriter(w).write([{ text: "Never edit widget snapshots by hand.", kind: "rule", severity: "must", origin: "instructions", scope: "project", urgency: "hint", paths: ["src/feature/"], source: { file: "src/feature/AGENTS.md", sha: "x", section: "Rules", lines: [1, 2] } }]);
     w.close();
     git(repo, "checkout", "-q", "main");
     w = w.reopen();
@@ -292,7 +292,7 @@ describe("just-in-time delivery (§6.8.5, §6.10.2)", () => {
     const never = await rule("Never edit files in src/db/generated.", { severity: "must", urgency: "immediate", paths: ["packages/api/src/db/"], source: src("packages/api/src/db/AGENTS.md"), triggersOn: ["edit"] });
     const fat = await rule("In the db layer, handlers may hold query logic.", { severity: "should", paths: ["packages/api/src/db/"], source: src("packages/api/src/db/AGENTS.md") });
     w.graph.link(fat, "contradicts", thin);
-    w.graph.commit("personal");
+    w.graph.commit("project");
     const soft = await remember(w, "`users` rows are soft-deleted via `deletedAt`.", { paths: ["packages/api/src/db/schema.ts"], validFrom: "2026-10-02T00:00:00.000Z" });
     const seed = await remember(w, "Seed data lives in prisma/seed.ts and is long to explain in full detail.", { title: "Seed data lives in prisma/seed.ts", urgency: "caption", paths: ["packages/api/src/db/schema.ts"] });
     const quiet = await remember(w, "Background trivia about the schema.", { urgency: "passive", paths: ["packages/api/src/db/schema.ts"] });
@@ -306,7 +306,7 @@ describe("just-in-time delivery (§6.8.5, §6.10.2)", () => {
     const t = await setup();
     write(t.repo, "packages/api/src/db/schema.ts", "export const users = { deletedAt: null, email: '' };\n");
     t.w.paths.noteWrite("packages/api/src/db/schema.ts");
-    t.w.graph.commit("personal");
+    t.w.graph.commit("project");
     const block = t.d.block({ action: "read", paths: ["packages/api/src/db/schema.ts"] }, none)!;
     const id = (r: ScopedNode) => `[m:${r.node.id}]`;
     expect(block.text.split("\n")).toEqual([
@@ -388,11 +388,11 @@ describe("just-in-time delivery (§6.8.5, §6.10.2)", () => {
     }
     expect(cmd("cat packages/api/src/db/generated/client.ts")).toBeNull();
     // memories flagged as conflicting with an ingested instruction do not trigger the pre-edit gate
-    t.w.graph.sd("personal").patchNode(t.never.node.id, { flags: ["conflicts-instruction"] });
-    t.w.graph.commit("personal");
+    t.w.graph.sd("project").patchNode(t.never.node.id, { flags: ["conflicts-instruction"] });
+    t.w.graph.commit("project");
     expect(t.d.gate({ action: "edit", paths: ["packages/api/src/db/generated/client.ts"] }, ctx())).toBeNull();
-    t.w.graph.sd("personal").patchNode(t.never.node.id, { flags: [] });
-    t.w.graph.commit("personal");
+    t.w.graph.sd("project").patchNode(t.never.node.id, { flags: [] });
+    t.w.graph.commit("project");
     // switch: with the gate off, immediate memories are treated as hints
     t.w.cfg.urgency.gate = "off";
     expect(cmd("pnpm prisma migrate reset")).toBeNull();
@@ -401,23 +401,23 @@ describe("just-in-time delivery (§6.8.5, §6.10.2)", () => {
     t.w.close();
   });
 
-  it("builds the always-on Project rules section from root rules, with the shared-scope restriction", async () => {
+  it("builds the always-on Project rules section from root rules", async () => {
     const repo = initRepo();
     mkdirSync(join(repo, "packages/api"), { recursive: true });
     const w = world({ cwd: join(repo, "packages/api") });
     const add = async (text: string, over: Record<string, unknown>): Promise<MemoryNode> => (await remember(w, text, { kind: "rule", severity: "should", ...over })).node;
-    const rootMust = await add("Use pnpm, never npm.", { severity: "must", origin: "instructions", scope: "shared", paths: [repo] });
-    const cwdRule = await add("API code uses the Result type.", { origin: "instructions", scope: "shared", paths: [join(repo, "packages/api") + "/"] });
-    const cap = await add("Prefer small commits with long explanation text here.", { title: "Prefer small commits", origin: "instructions", scope: "shared", urgency: "caption", paths: [repo] });
-    await add("Passive root rule.", { origin: "instructions", scope: "shared", urgency: "passive", paths: [repo] });
-    const learnedShared = await add("A rule a teammate's agent learned.", { origin: "harvest", scope: "shared", paths: [repo] }); // shared, but not from instruction files
-    const personal = await add("My own root rule.", { origin: "explicit", scope: "personal", paths: [repo] });
+    const rootMust = await add("Use pnpm, never npm.", { severity: "must", origin: "instructions", scope: "project", paths: [repo] });
+    const cwdRule = await add("API code uses the Result type.", { origin: "instructions", scope: "project", paths: [join(repo, "packages/api") + "/"] });
+    const cap = await add("Prefer small commits with long explanation text here.", { title: "Prefer small commits", origin: "instructions", scope: "project", urgency: "caption", paths: [repo] });
+    await add("Passive root rule.", { origin: "instructions", scope: "project", urgency: "passive", paths: [repo] });
+    const learnedShared = await add("A rule a teammate's agent learned.", { origin: "harvest", scope: "project", paths: [repo] }); // shared, but not from instruction files
+    const personal = await add("My own root rule.", { origin: "explicit", scope: "project", paths: [repo] });
     const globalRule = await add("Global habit from ~/.pi/agent/AGENTS.md.", { origin: "instructions", scope: "global" });
-    await add("Deeper rule elsewhere.", { origin: "instructions", scope: "shared", paths: [join(repo, "docs") + "/"] });
+    await add("Deeper rule elsewhere.", { origin: "instructions", scope: "project", paths: [join(repo, "docs") + "/"] });
     const d = new PathDelivery(w);
     const pr = d.projectRules();
-    expect(pr.ids.sort()).toEqual([rootMust.id, cwdRule.id, cap.id, personal.id, globalRule.id].sort());
-    expect(pr.ids).not.toContain(learnedShared.id);
+    expect(pr.ids.sort()).toEqual([rootMust.id, cwdRule.id, cap.id, personal.id, learnedShared.id, globalRule.id].sort());
+    expect(pr.ids).toContain(learnedShared.id);
     expect(pr.text.split("\n")[0]).toBe(`- MUST   [m:${rootMust.id}] Use pnpm, never npm.`);
     expect(pr.text).toContain(`- [m:${cap.id}] Prefer small commits`);
     expect(pr.text).toContain(`- SHOULD [m:${cwdRule.id}] API code uses the Result type. (packages/api/**)`);

@@ -9,12 +9,34 @@ import { cleanupTmp, initRepo, testConfig, write } from "./helpers/fixtures.ts";
 afterAll(cleanupTmp);
 
 async function seed(w: World, items: Array<Record<string, unknown> & { text: string }>): Promise<string[]> {
-  const res = await new MemoryWriter(w).write(items.map((it) => ({ origin: "explicit" as const, scope: "personal" as const, urgency: "hint" as const, skipConflicts: true, skipDedup: true, ...it })));
+  const res = await new MemoryWriter(w).write(items.map((it) => ({ origin: "explicit" as const, scope: "project" as const, urgency: "hint" as const, skipConflicts: true, skipDedup: true, ...it })));
   await w.sim.embedNodes(w.graph);
   return res.map((r) => r.id!);
 }
 
 describe("retrieval core (§6.4.3)", () => {
+  it("enforces scope and ignored actors on seeds, incoming edges, contradictions and cards", async () => {
+    const w = world({ cwd: initRepo() });
+    const [id, other, hidden] = await seed(w, [
+      { text: "Marmalade is delicious." },
+      { text: "Other recipes.", scope: "global" },
+      { text: "Marmalade is too sweet." },
+    ]);
+    const g = w.graph;
+    const seedRef = g.get(id!)!;
+    g.link(seedRef, "contradicts", g.get(other!)!);
+    g.link(g.get(hidden!)!, "contradicts", seedRef);
+    g.sd("project").patchNode(hidden!, { provenance: { actor: "ignored" } });
+    w.cfg.project.ignoreActors = ["ignored"];
+    g.commit("project");
+    const hits = await new Retriever(w).retrieve("marmalade", { scopes: ["project"] });
+    expect(hits.map((h) => h.ref.node.id)).toEqual([id]);
+    expect(g.getIn("project", hidden!)).toBeNull();
+    expect(renderCard(seedRef, g, w.paths, { scopes: ["project"] })).not.toContain("conflicts with");
+    expect(g.neighbors(seedRef).map((n) => n.other.node.id)).toEqual([other]);
+    w.close();
+  });
+
   it("fuses semantic and lexical candidates and spreads activation along edges", async () => {
     const w = world({ cwd: initRepo(), embeddings: "dense" });
     const [cache, ttl, deploy, hop2, far] = await seed(w, [
@@ -29,7 +51,7 @@ describe("retrieval core (§6.4.3)", () => {
     g.link(ref(cache!), "causes", ref(ttl!), { w: 0.8 });
     g.link(ref(ttl!), "precedes", ref(hop2!), { w: 0.8 });
     g.link(ref(hop2!), "precedes", ref(far!), { w: 0.8 }); // three hops away: out of reach
-    g.commit("personal");
+    g.commit("project");
     const hits = await new Retriever(w).retrieve("why do concurrent token cache refreshes race");
     const ids = hits.map((h) => h.ref.node.id);
     expect(ids[0]).toBe(cache);
@@ -66,7 +88,7 @@ describe("retrieval core (§6.4.3)", () => {
       { text: `${base} (anchored).`, paths: ["src/db/schema.ts"] },
       { text: `${base} (pinned).`, pin: true },
     ]);
-    const sd = w.graph.sd("personal");
+    const sd = w.graph.sd("project");
     sd.patchNode(old!, { layer: "short" });
     for (const id of [fresh, worthy, ignored, anchored]) sd.patchNode(id!, { layer: "short" });
     // "old" has decayed far below the others; "pinned" is just as old but never decays
@@ -78,7 +100,7 @@ describe("retrieval core (§6.4.3)", () => {
     sd.incCounter(worthy!, "used", 6);
     sd.incCounter(worthy!, "delivered", 6);
     sd.incCounter(ignored!, "delivered", 8);
-    w.graph.commit("personal");
+    w.graph.commit("project");
     w.graph.syncIndexes();
     const r = new Retriever(w);
     const score: Record<string, number> = {};
@@ -110,8 +132,8 @@ describe("retrieval core (§6.4.3)", () => {
     g.link(g.get(newPort!)!, "supersedes", g.get(oldPort!)!);
     g.link(g.get(a!)!, "contradicts", g.get(b!)!);
     g.link(g.get(b!)!, "contradicts", g.get(a!)!);
-    g.sd("personal").patchNode(dormant!, { status: "dormant" });
-    g.commit("personal");
+    g.sd("project").patchNode(dormant!, { status: "dormant" });
+    g.commit("project");
     g.syncIndexes();
     const r = new Retriever(w);
     expect((await r.retrieve("API server port")).map((h) => h.ref.node.id)).toEqual([newPort]);
@@ -122,7 +144,7 @@ describe("retrieval core (§6.4.3)", () => {
     expect(pair).toEqual(expect.arrayContaining([a, b]));
     // cards show the markers
     const card = renderCard(g.get(a!)!, g, w.paths);
-    expect(card).toMatch(new RegExp(`^\\[m:${a}\\] personal · short-term · as of 2026-11-20`));
+    expect(card).toMatch(new RegExp(`^\\[m:${a}\\] project · short-term · as of 2026-11-20`));
     expect(card).toContain(`⚠ conflicts with [m:${b}]`);
     expect(renderCard(g.get(oldPort!)!, g, w.paths, { history: true })).toContain(`⟂ superseded by [m:${newPort}] on 2026-11-20`);
     expect(renderCard(g.get(oldPort!)!, g, w.paths)).not.toContain("⟂");
@@ -159,9 +181,9 @@ describe("proactive path (§6.4.1)", () => {
       { text: "Database migrations were introduced in 2021.", urgency: "passive" },
       { text: "Database migration tooling was evaluated: flyway vs prisma." },
     ]);
-    const sd = w.graph.sd("personal");
+    const sd = w.graph.sd("project");
     sd.incCounter(dead!, "delivered", 12);
-    w.graph.commit("personal");
+    w.graph.commit("project");
     const r = new Retriever(w);
     const purpose = { label: "Add a database migration for the orders table", reason: "the user asked for a new column", parentLabel: "Ship the orders feature" };
     // fail-safe: no decision model → inject nothing

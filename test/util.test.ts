@@ -8,7 +8,6 @@ import { applyProjectOverrides, DEFAULT_CONFIG, deepMerge, diffConfig, effective
 import { createTimeSlicer, raceTimeout, sleep, yieldToEventLoop } from "../src/util/async.ts";
 import { errMsg } from "../src/util/errors.ts";
 import { takeOverStale, tryLock, writeFileAtomic } from "../src/util/fs.ts";
-import { applyIgnoreFix, checkSharedIgnored, describeIgnoreProblem } from "../src/util/gitignore.ts";
 import { commandMatcher, globCompiles, pathMatcher } from "../src/util/glob.ts";
 import { findIds, parseId, randomId8 } from "../src/util/ids.ts";
 import { imageCostFor, imageSize, imageTokens } from "../src/util/images.ts";
@@ -152,13 +151,9 @@ describe("config", () => {
     expect(config.providers.decision?.url).toBe("https://real");
     expect(config.providers.aux.guard.deny).toContain("terraform destroy*");
     expect(config.providers.aux.guard.deny).toContain("git push*");
-    expect(config.memory.routing.shared).toBe(0.85); // looser value refused
     expect(config.memory.routing.global).toBe(0.9); // stricter value accepted
     expect(config.memory.caps.short).toBe(100);
-    expect(config.shared.review).toBe(true);
-    expect(config.shared.ignoreActors).toEqual([]);
-    expect(config.shared.compactOn).toBe("default-branch");
-    expect(config.evolution.sharedStrategy).toBe("auto");
+    expect(config.project.ignoreActors).toEqual([]);
     expect(config.evolution.policy).toBe("teacher");
     expect(config.urgency.gate).toBe("off");
     expect(config.context.rho).toBe(0.7);
@@ -480,36 +475,5 @@ describe("image token estimation", () => {
     expect(imageTokens({ data: png }, gemini3)).toBe(1120);
     // Small icon is much cheaper than the old flat 1200
     expect(imageTokens({ data: gifBase64(200, 200) }, claude)).toBeLessThan(100);
-  });
-});
-
-describe("shared store gitignore detection and verified fix", () => {
-  it("detects .pi/ exclusion, finds the multi-line re-include fix, and verifies it clears checkSharedIgnored", () => {
-    const repo = initRepo();
-    write(repo, ".gitignore", "node_modules/\n.pi/\n");
-    commitAll(repo);
-
-    const problem = checkSharedIgnored(repo);
-    expect(problem).toBeDefined();
-    expect(problem!.source).toBe(".gitignore");
-    expect(problem!.pattern).toBe(".pi/");
-    expect(problem!.fix).toEqual(expect.objectContaining({ file: ".gitignore", lines: ["!/.pi/", "/.pi/*", "!/.pi/realctx2/", "!/.pi/realctx2/**"] }));
-    expect(describeIgnoreProblem(problem!)).toContain("/realctx2 git fix-gitignore");
-
-    applyIgnoreFix(repo, problem!.fix!);
-    expect(checkSharedIgnored(repo)).toBeUndefined();
-  });
-
-  it("handles nested .pi/.gitignore and *.loro rules cleanly", () => {
-    const repo = initRepo();
-    write(repo, ".pi/.gitignore", "*\n");
-    commitAll(repo);
-
-    const problem = checkSharedIgnored(repo);
-    expect(problem).toBeDefined();
-    expect(problem!.source).toBe(".pi/.gitignore");
-    expect(problem!.fix?.file).toBe(".pi/.gitignore");
-    applyIgnoreFix(repo, problem!.fix!);
-    expect(checkSharedIgnored(repo)).toBeUndefined();
   });
 });

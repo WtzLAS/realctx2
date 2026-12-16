@@ -256,8 +256,7 @@ export class PathDelivery {
   // ───────────── always-on rules (§6.9.5)
   /**
    * Rules anchored at the repo root or at an ancestor of the working directory, rendered by
-   * urgency within the budget. From the shared scope only ingested instruction rules qualify,
-   * and only in a trusted project (§7.12).
+   * urgency within the budget.
    */
   projectRules(): { text: string; ids: string[]; overflow: string[] } {
     const g = this.s.graph;
@@ -266,7 +265,6 @@ export class PathDelivery {
     const consider = (ref: ScopedNode, depth: number, at: string) => {
       const n = ref.node;
       if (n.kind !== "rule" || n.status !== "active") return;
-      if (ref.scope === "shared" && n.origin !== "instructions") return;
       if (!chosen.has(key(ref))) chosen.set(key(ref), { ref, depth, at });
     };
     // anchors that cover the working directory itself: the root glob and subtrees above it
@@ -276,7 +274,7 @@ export class PathDelivery {
       consider({ scope: c.scope, node: c.node }, c.depth, c.at);
     }
     // ingested rules without any anchor apply everywhere (home-directory instruction files)
-    for (const ref of g.active()) if (ref.node.origin === "instructions" && ref.node.kind === "rule" && !ref.node.anchors.length && ref.scope !== "shared") consider(ref, 0, ROOT_GLOB);
+    for (const ref of g.active()) if (ref.node.origin === "instructions" && ref.node.kind === "rule" && !ref.node.anchors.length) consider(ref, 0, ROOT_GLOB);
     const cfg = this.s.cfg;
     const rules = [...chosen.values()].filter((r) => effectiveUrgency(r.ref.node, cfg) !== "passive");
     rules.sort((a, b) => URGENCY_RANK[effectiveUrgency(a.ref.node, cfg)] - URGENCY_RANK[effectiveUrgency(b.ref.node, cfg)] || (SEVERITY_RANK[a.ref.node.severity ?? "info"] ?? 3) - (SEVERITY_RANK[b.ref.node.severity ?? "info"] ?? 3) || a.depth - b.depth || (a.ref.node.id < b.ref.node.id ? -1 : 1));

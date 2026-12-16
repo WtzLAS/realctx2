@@ -35,7 +35,7 @@ export function applyStateDiff(before: ScopeDoc, after: ScopeDoc, target: ScopeD
     const known = idMap.get(id);
     if (known) return known;
     let mapped: string | undefined;
-    if (target.pathEntry(id)) mapped = id;
+    if (target.pathEntry(id) && (!opts.additiveOnly || target.pathOf(id) === after.pathOf(id))) mapped = id;
     else {
       const entry = after.pathEntry(id) ?? before.pathEntry(id);
       if (entry) mapped = target.findPath(entry.path) ?? target.ensurePath(entry.path, entry.data.kind, { blob: entry.data.blob, fingerprint: entry.data.fingerprint, commit: entry.data.lastSeen.commit });
@@ -49,7 +49,9 @@ export function applyStateDiff(before: ScopeDoc, after: ScopeDoc, target: ScopeD
     const prev = beforePaths.get(entry.id);
     if (!prev) {
       if (!target.findPath(entry.path)) report.paths++;
-      mapPath(entry.id);
+      const existed = target.findPath(entry.path);
+      const mapped = mapPath(entry.id);
+      if (mapped && !existed) target.patchPath(mapped, entry.data);
       continue;
     }
     const tid = mapPath(entry.id);

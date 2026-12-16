@@ -184,7 +184,7 @@ describe("store files", () => {
   it("writes immutable, uniquely named update files and reloads them", () => {
     const dir = join(tmp(), "store");
     const s = openStore(dir);
-    expect(JSON.parse(readFileSync(join(dir, "store.json"), "utf8"))).toMatchObject({ format: 2, scope: "project-personal" });
+    expect(JSON.parse(readFileSync(join(dir, "store.json"), "utf8"))).toMatchObject({ format: 2, scope: "project" });
     expect(s.flush().kind).toBe("none"); // nothing but bookkeeping
     s.sd.insertNode(node({ id: "aaaaaaaa", text: "first" }));
     s.commit("write");
@@ -220,7 +220,7 @@ describe("store files", () => {
     const repo = initRepo();
     const w = world({ cwd: repo });
     const mem = new MemoryRuntime({ layout: w.layout, cfg: w.cfg, cwd: repo, trusted: true, decision: w.decision, aux: w.aux, clock: w.clock, sessionId: "sess-test", harness: "test" });
-    const store = mem.graph.handle("personal").store;
+    const store = mem.graph.handle("project").store;
     store.sd.insertNode(node({ id: "aaaaaaaa", text: "first" }));
     store.commit("write");
     w.now.t += (w.cfg.storage.flushMinutes + 1) * 60_000;
@@ -589,39 +589,23 @@ describe("compaction (§7.7)", () => {
 const pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:" + "1".repeat(64) + "\nsize 12345\n";
 
 describe("asynchronous Git LFS recovery", () => {
-  it("hides a suspended scope, then loads and indexes it in place without repeating the pull", async () => {
+  it("leaves unresolved legacy LFS stores intact until a manual pull", () => {
     const repo = initRepo();
-    const w = world({ cwd: repo });
-    const store = w.graph.handle("shared").store;
-    store.sd.insertNode(node({ id: "aaaaaaaa" }));
-    store.commit();
-    const file = store.flush().file!;
+    const source = sharedStore(repo);
+    source.sd.insertNode(node({ id: "aaaaaaaa" }));
+    const file = source.flush().file!;
     const bytes = readFileSync(file);
-    w.close();
+    source.close();
     writeFileSync(file, pointer);
-    let finish!: () => void;
-    const calls: string[][] = [];
-    w.graph.project.git!.lfs = (args) => new Promise((resolve) => {
-      calls.push(args);
-      finish = () => { writeFileSync(file, bytes); resolve(Buffer.alloc(0)); };
-    });
-    const graph = MemoryGraph.open(w.graph.opts);
-    try {
-      expect(graph.has("shared")).toBe(false);
-      expect(graph.sharedHidden).toMatch(/git lfs pull/);
-      expect(graph.visible()).not.toContain("shared");
-      expect(graph.get("aaaaaaaa")).toBeNull();
-      graph.refresh();
-      graph.refresh();
-      expect(calls).toEqual([["pull", "--include", ".pi/realctx2/**"]]);
-      finish();
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      expect(graph.sharedHidden).toBeNull();
-      expect(graph.handle("shared").index).not.toBeNull();
-      expect(graph.get("aaaaaaaa")?.scope).toBe("shared");
-    } finally {
-      graph.close();
-    }
+    const w = world({ cwd: repo });
+    expect(w.graph.get("aaaaaaaa")).toBeNull();
+    expect(existsSync(file)).toBe(true);
+    w.close();
+    writeFileSync(file, bytes);
+    const next = MemoryGraph.open(w.graph.opts);
+    expect(next.get("aaaaaaaa")?.scope).toBe("project");
+    expect(existsSync(file)).toBe(false);
+    next.close();
   });
 
   it("keeps local changes through a failed pull, manual repair and refresh", async () => {
@@ -700,8 +684,6 @@ describe("shared store in git", () => {
     expect(s.flush().kind).toBe("update");
     expect(existsSync(journal)).toBe(false);
     expect(JSON.parse(readFileSync(join(s.dir, "store.json"), "utf8"))).toMatchObject({ format: 2, scope: "project-shared" });
-    expect(readFileSync(join(s.dir, ".gitattributes"), "utf8")).toMatch(/\*\.loro (binary|filter=lfs)/);
-    expect(existsSync(join(s.dir, "README.md"))).toBe(true);
     commitAll(repo, "memory");
     // a read-only session only bumps counters
     const reader = sharedStore(repo);
@@ -723,9 +705,9 @@ describe("shared store in git", () => {
 
   it("flushes buffered counters once the threshold is crossed, or on demand", () => {
     const repo = initRepo();
-    const cfg = testConfig({ shared: { counterFlushThreshold: 5 } });
+    const cfg = testConfig();
     const home = join(tmp(), "home");
-    const s = sharedStore(repo, {}, { home, cfg });
+    const s = sharedStore(repo, { counterFlushThreshold: 5 }, { home, cfg });
     s.sd.insertNode(node({ id: "aaaaaaaa" }));
     s.commit();
     s.flush();
@@ -1024,9 +1006,15 @@ describe("purge (§7.10)", () => {
     const capped = openStore(dir, { cfg: testConfig({ storage: { maxSnapshotBytes: 10 } }) });
     capped.sd.patchNode("secret01", { status: "purged" });
     capped.pendingPurge.add("secret01");
+    capped.sd.insertNode(node({ id: "unrelate", text: "new note" }));
     capped.commit();
-    const res = capped.flush();
-    expect(res.kind).toBe("none");
+    const res = capped.close();
+    expect(res.kind).toBe("deferred");
+    const retry = openStore(dir);
+    expect(retry.pendingPurge.has("secret01")).toBe(true);
+    expect(retry.sd.getNode("unrelate")?.text).toBe("new note");
+    expect(retry.close().kind).toBe("snapshot");
+    expect(openStore(dir).sd.getNode("secret01")).toBeNull();
     expect(capped.pendingPurge.has("secret01")).toBe(true);
     expect(capped.problems.some((p) => p.problem.includes("pending purge retained"))).toBe(true);
   });

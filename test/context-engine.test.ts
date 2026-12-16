@@ -92,6 +92,56 @@ describe("Precip (§5.3)", () => {
     expect(layer.match(/\[r:[0-9a-z]{8}\]/g)!.length).toBe(record.children.length);
   });
 
+  it("consolidates work done after compaction without replacing the summary or advancing twice", async () => {
+    const s = new Session({ cfg: cfg({ precipSkipTokens: 0 }) });
+    const log = consolidators(s.aux);
+    await s.start();
+    await s.user("prepare the release");
+    await s.intent({ action: "open", intents: ["Package", "Publish"].map((label) => ({ label, done: label + " done" })) });
+    const first = s.engine.state.innermost()!;
+    s.h.raw = [{ ...s.h.raw[0]!, kind: "summary", id: "compact", text: "Prior work" }];
+    await s.engine.rebuild();
+    await s.round("assembled the release artifact", work(1));
+    await closeIntent(s);
+    await s.drain();
+    await s.round("publishing", work(2, 20));
+    const record = [...s.engine.state.records.values()].find((r) => r.kind === "precip");
+    expect(record?.intentId).toBe(first.id);
+    expect(record?.anchorId).not.toBe("compact");
+    expect(log.find((t) => t.role === "precip")?.data.at(-1)?.text).toContain("assembled the release artifact");
+    expect((await s.h.listEntries())[0]).toMatchObject({ id: "compact", text: "Prior work", omitted: false });
+    await s.engine.rebuild();
+    expect(s.engine.state.innermost()?.label).toBe("Publish");
+  });
+
+  it("consolidates to-dos separately and skips queued items that never started", async () => {
+    const s = new Session({ cfg: cfg({ precipSkipTokens: 0 }) });
+    const log = consolidators(s.aux);
+    await s.start();
+    await s.user("fix login");
+    await openIntent(s, "Fix login");
+    const intents = ["Reproduce", "Fix", "Document"].map((label) => ({ label, done: label + " done" }));
+    await s.intent({ action: "open", intents });
+    const first = s.engine.state.innermost()!;
+    await s.round("found the failing case", work(1));
+    await closeIntent(s);
+    await s.drain();
+    const second = s.engine.state.innermost()!;
+    await s.round("fixed the refresh logic", work(2));
+    await closeIntent(s, { count: 2 });
+    await s.drain();
+    await s.round("finished", work(3, 20));
+
+    const folded = [...s.engine.state.records.values()].filter((r) => r.kind === "precip");
+    expect(folded).toMatchObject([first, second].map((i) => ({ intentId: i.id, anchorId: i.guidanceEntryId, telos: ["Fix login"] })));
+    const spans = log.filter((t) => t.role === "precip").map((t) => t.data.find((d) => d.label === "WORK TO CONSOLIDATE")!.text);
+    expect(spans).toHaveLength(2);
+    expect(spans[0]).toContain("found the failing case");
+    expect(spans[1]).toContain("fixed the refresh logic");
+    expect(spans[1]).not.toContain("found the failing case");
+    await hiddenReachable(s);
+  });
+
   it("skips the replacement when the span is small, and consolidates intent-only closures together", async () => {
     const s = new Session({ cfg: cfg() });
     const log = consolidators(s.aux);
@@ -525,7 +575,7 @@ describe("memory in the loop", () => {
     await s.start();
     return { w, mem, s, repo };
   }
-  const remember = async (mem: MemoryRuntime, text: string, over: Record<string, unknown> = {}) => (await new MemoryWriter(mem).write([{ text, origin: "explicit", scope: "personal", urgency: "hint", skipConflicts: true, skipDedup: true, ...over }]))[0]!.id!;
+  const remember = async (mem: MemoryRuntime, text: string, over: Record<string, unknown> = {}) => (await new MemoryWriter(mem).write([{ text, origin: "explicit", scope: "project", urgency: "hint", skipConflicts: true, skipDedup: true, ...over }]))[0]!.id!;
 
   it("delivers path memories with tool results, without repeats while they are visible", async () => {
     const { mem, s } = await setup();
@@ -609,7 +659,7 @@ describe("memory in the loop", () => {
     // the rule that was never shown still collects its violation: this is what drives escalation
     expect(mem.graph.get(unshown)!.node.counters.violations_caption).toBeCloseTo(0.7);
     // intent outcomes feed EvoDisco's state
-    expect(mem.evoLog.outcomes("personal")).toEqual([1]);
+    expect(mem.evoLog.outcomes("project")).toEqual([1]);
     mem.shutdown();
   });
 
@@ -644,7 +694,7 @@ describe("memory in the loop", () => {
     while (gates.length) await release();
     const b2 = await s.round("thinking", [{ name: "bash", args: { command: "true" }, output: "ok" }]);
     const late = b2.messages.find((m) => m.content.startsWith("[intent] Memory that may help"))!;
-    expect(late.content).toMatch(new RegExp(`^\\[intent\\] Memory that may help with "Fix the TokenCache refresh race":\\n\\[m:${card}\\] personal · short-term · as of 2026-11-20\\nTokenCache\\.refresh must be single-flight`));
+    expect(late.content).toMatch(new RegExp(`^\\[intent\\] Memory that may help with "Fix the TokenCache refresh race":\\n\\[m:${card}\\] project · short-term · as of 2026-11-20\\nTokenCache\\.refresh must be single-flight`));
     expect(late.content).not.toContain(seen);
     expect(s.engine.state.deliveries.filter((d) => d.channel === "proactive").map((d) => d.id)).toEqual([`m:${card}`]);
     // delivered once
@@ -691,21 +741,21 @@ describe("memory in the loop", () => {
     const { mem, s } = await setup();
     const card = await remember(mem, "TokenCache.refresh must be single-flight; concurrent refreshes race on pending.", {});
     s.decision.on("proactive.gate", (_e, qs) => Object.fromEntries(qs.map((q) => [q.name, 0.9])));
-    s.decision.on("write.route", (_e, qs) => Object.fromEntries(qs.map((q): [string, number | Record<string, number>] => [q.name, q.name.startsWith("scope.") ? { project_personal: 0.9 } : q.name.startsWith("urgency.") ? { caption: 0.9 } : 0.01])));
+    s.decision.on("write.route", (_e, qs) => Object.fromEntries(qs.map((q): [string, number | Record<string, number>] => [q.name, q.name.startsWith("scope.") ? { project: 0.9 } : q.name.startsWith("urgency.") ? { caption: 0.9 } : 0.01])));
     await s.user("the token cache refresh races, please fix");
     const opened = await openIntent(s, "Fix the TokenCache refresh race");
-    expect(opened.text).toContain(`Memory that may help:\n[m:${card}] personal · short-term · as of 2026-11-20`);
+    expect(opened.text).toContain(`Memory that may help:\n[m:${card}] project · short-term · as of 2026-11-20`);
     expect(s.engine.state.deliveries.map((d) => [d.id, d.channel])).toEqual([[`m:${card}`, "proactive"]]);
     // the purpose is remembered for importance and for EvoDisco's query cache
-    expect(mem.graph.handle("personal").index!.purposes().map((p) => p.text)).toEqual(["Fix the TokenCache refresh race\nbecause Fix the TokenCache refresh race"]);
-    expect(mem.caches.for("personal")).toEqual(["Fix the TokenCache refresh race because Fix the TokenCache refresh race"]);
+    expect(mem.graph.handle("project").index!.purposes().map((p) => p.text)).toEqual(["Fix the TokenCache refresh race\nbecause Fix the TokenCache refresh race"]);
+    expect(mem.caches.for("project")).toEqual(["Fix the TokenCache refresh race because Fix the TokenCache refresh race"]);
     for (let i = 0; i < 4; i++) await s.round(`fixing ${i}`, work(i));
     await closeIntent(s);
     await s.drain();
     await s.round("after", work(9, 30));
     await s.drain();
     // Precip's memory and sidecar became an episode, with provenance pointing back at the t: ID
-    const episode = mem.graph.all(["personal"]).find((r) => r.node.kind === "episode")!;
+    const episode = mem.graph.all(["project"]).find((r) => r.node.kind === "episode")!;
     const record = [...s.engine.state.records.values()][0]!;
     expect(episode.node).toMatchObject({ layer: "short", origin: "harvest", evaluation: "good", provenance: { sessionId: "sess-test", turnId: record.id } });
     expect(episode.node.signature).toEqual(expect.arrayContaining(["src/a.ts", "pnpm test"]));
@@ -716,7 +766,7 @@ describe("memory in the loop", () => {
     // idle harvest: short sessions still produce knowledge
     expect(await s.engine.idleHarvest()).toBe(2);
     await s.drain();
-    const facts = mem.graph.all(["personal"]).filter((r) => r.node.evaluation === "bad" || r.node.text.startsWith("Fact"));
+    const facts = mem.graph.all(["project"]).filter((r) => r.node.evaluation === "bad" || r.node.text.startsWith("Fact"));
     expect(facts.length).toBe(2);
     expect(s.engine.state.records.get(record.id)!.knowledge!.every((k) => typeof k.memoryId === "string")).toBe(true);
     expect(await s.engine.idleHarvest()).toBe(0);

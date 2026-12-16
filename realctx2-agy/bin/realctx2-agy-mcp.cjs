@@ -17,7 +17,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 
 function defaultDataDir() {
-  const home = process.env.REALCTX2_HOME || path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"), "realctx2");
+  const home = process.env.REALCTX2_HOME || path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agents"), "realctx2");
   return path.join(home, "agy", "plugin-data");
 }
 

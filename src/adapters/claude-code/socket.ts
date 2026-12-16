@@ -1,7 +1,7 @@
 /**
  * The local socket between Claude Code's hook commands and the session's engine host (§4.6.1):
  * one JSON request line in, one JSON response line out. The registry under
- * `~/.pi/agent/realctx2/claude-code/run/` tells a hook which socket belongs to its session.
+ * `~/.pi/agents/realctx2/claude-code/run/` tells a hook which socket belongs to its session.
  */
 import { execFileSync } from "node:child_process";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";

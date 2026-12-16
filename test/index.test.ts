@@ -52,7 +52,7 @@ describe("sqlite shim", () => {
 
 describe("memory index", () => {
   it("follows the document forwards and backwards, and indexes by status", () => {
-    const sd = ScopeDoc.create({ scope: "personal" });
+    const sd = ScopeDoc.create({ scope: "project" });
     const pid = sd.ensurePath("src/auth/tokenCache.ts", "file");
     sd.insertNode(node({ id: "aaaaaaaa", title: "single-flight refresh", text: "TokenCache.refresh must be single-flight; concurrent refreshes race on pending.", signature: ["TokenCache.refresh"], anchors: [{ kind: "file", pathId: pid, role: "about", status: "live" }] }));
     sd.insertNode(node({ id: "bbbbbbbb", text: "Run pnpm db:generate after editing the prisma schema.", signature: ["pnpm db:generate"] }));
@@ -79,7 +79,7 @@ describe("memory index", () => {
     expect(idx.bm25("mutex", { limit: 5 }).map((s) => s.id)).toEqual(["aaaaaaaa"]);
     expect(idx.bm25("pending", { limit: 5 })).toEqual([]);
     // "branch switch": the document goes back to a state without the edit
-    const older = ScopeDoc.create({ scope: "personal" });
+    const older = ScopeDoc.create({ scope: "project" });
     older.insertNode(node({ id: "bbbbbbbb", text: "Run pnpm db:generate after editing the prisma schema." }));
     older.commit();
     expect(idx.sync(older, "v0")).toEqual({ upserted: 1, removed: 2 });
@@ -278,7 +278,7 @@ describe("turn index", () => {
   });
 
   it("matches CJK queries and camelCase/snake_case sub-words via FTS5 pre-tokenization", () => {
-    const sd = ScopeDoc.create({ scope: "personal" });
+    const sd = ScopeDoc.create({ scope: "project" });
     sd.insertNode(node({ id: "cjk00001", title: "缓存策略", text: "部署到生产环境前必须清理旧的缓存策略并刷新令牌。" }));
     sd.insertNode(node({ id: "id000001", title: "Token cache helper", text: "Call refreshAuthToken or clear_cache_entries before rotating keys." }));
     sd.commit();

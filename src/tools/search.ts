@@ -9,7 +9,7 @@ import { parseId } from "../util/ids.ts";
 import { clipTokens, estimateTokens } from "../util/text.ts";
 import { fail, int, ok, oneOf, projectSessions, str, strList, type ToolEnv } from "./env.ts";
 
-const SCOPES: ScopeName[] = ["global", "personal", "shared"];
+const SCOPES: ScopeName[] = ["global", "project"];
 
 export interface SearchParams {
   query: string;
@@ -19,6 +19,7 @@ export interface SearchParams {
   mode: "quick" | "thorough";
   scopes?: ScopeName[];
   path?: string;
+  projectRoot?: string;
   history: boolean;
   limit: number;
   budget: number;
@@ -31,6 +32,7 @@ function parseSearch(env: ToolEnv, p: Record<string, unknown>, aux: boolean): Se
   // aux sessions get quick mode only: thorough mode would start aux work of its own (§9.3.2)
   const mode = aux ? "quick" : (oneOf(p.mode, ["quick", "thorough"] as const) ?? "quick");
   const scopes = strList(p.scopes).filter((s): s is ScopeName => (SCOPES as string[]).includes(s));
+  if (p.scopes !== undefined && (!Array.isArray(p.scopes) || !scopes.length || scopes.length !== p.scopes.length)) return "scopes must be a non-empty list of global or project.";
   const s = env.cfg.memory.search;
   return {
     query,
@@ -40,6 +42,7 @@ function parseSearch(env: ToolEnv, p: Record<string, unknown>, aux: boolean): Se
     mode,
     scopes: scopes.length ? scopes : undefined,
     path: str(p.path),
+    projectRoot: str(p.project_root),
     history: p.history === true,
     limit: int(p.limit, 8, 1, 20),
     budget: int(p.budget_tokens, mode === "thorough" ? s.thoroughTokens : s.quickTokens, 200, 6000),
@@ -101,12 +104,18 @@ export async function runSearch(env: ToolEnv, raw: Record<string, unknown>, ctx:
   if (!mem) return fail("Memory is not available in this session.");
   const count = ctx.aux !== true;
   const sessions = sessionsFor(env, p.where);
-  const relPath = p.path ? (mem.paths.rel(p.path) ?? undefined) : undefined;
+  mem.projects.refresh();
+  const selected = mem.projects.at(p.projectRoot);
+  if (!selected) return fail("Unknown project_root. Use a known root or . for this project.");
+  const dest = p.path ? mem.projects.path(p.path, p.projectRoot ? selected.project.root ?? undefined : undefined) : null;
+  if (p.projectRoot && dest && selected !== dest.memory) return fail("path is outside project_root.");
+  if (dest) p.projectRoot = dest.memory.project.root ?? undefined;
+  const relPath = dest?.rel;
   const deliveries: PendingDelivery[] = [];
-  const cardDelivery = (ref: ScopedNode, full: boolean): PendingDelivery => ({ id: `m:${ref.node.id}`, kind: "card", channel: "search", nodeIds: [ref.node.id], scope: ref.scope, text: full ? ref.node.text : ref.node.title, signature: ref.node.signature, full });
+  const cardDelivery = (ref: ScopedNode, full: boolean): PendingDelivery => ({ id: `m:${ref.node.id}`, kind: "card", channel: "search", nodeIds: [ref.node.id], scope: ref.scope, projectRoot: ref.projectRoot, text: full ? ref.node.text : ref.node.title, signature: ref.node.signature, full });
 
   if (p.mode === "thorough") {
-    const res = await mem.thorough.run(p.query, { memory: p.memory, turns: p.turns, scopes: p.scopes, sessions, path: relPath, history: p.history, count, budgetTokens: p.budget, signal: ctx.signal });
+    const res = await mem.thorough.run(p.query, { projectRoot: p.projectRoot, memory: p.memory, turns: p.turns, scopes: p.scopes, sessions, path: relPath, history: p.history, count, budgetTokens: p.budget, signal: ctx.signal });
     if (!res.degraded) {
       const lines = res.cards.map(renderViewCard);
       lines.push(res.sufficient ? "Sufficient: the cards above cover the question." : `Missing: ${res.missing.length ? res.missing.join("; ") : "the evidence found does not settle the question"}`);
@@ -117,7 +126,7 @@ export async function runSearch(env: ToolEnv, raw: Record<string, unknown>, ctx:
           if (!id || seen.has(id.full)) continue;
           seen.add(id.full);
           if (id.type === "m") {
-            const ref = mem.graph.get(id.id);
+            const ref = mem.projects.find(id.id, p.projectRoot)?.ref;
             if (ref) deliveries.push({ ...cardDelivery(ref, false), text: c.claim });
           } else deliveries.push({ id: id.full, kind: "found", channel: "search", text: c.claim });
         }
@@ -135,7 +144,7 @@ export async function runSearch(env: ToolEnv, raw: Record<string, unknown>, ctx:
     // no aux model: the retrieved evidence is shown as in quick mode
     return quick(env, p, { memoryHits: res.memoryHits, turnHits: res.turnHits }, count, "(thorough mode needs the aux model, which is unavailable: showing the quick results)\n\n", relPath);
   }
-  const memoryHits = p.memory ? await mem.retriever.retrieve(p.query, { scopes: p.scopes, limit: p.limit, path: relPath, history: p.history, count, signal: ctx.signal }) : [];
+  const memoryHits = p.memory ? await mem.retriever.retrieve(p.query, { projectRoot: p.projectRoot, across: true, scopes: p.scopes, limit: p.limit, path: relPath, history: p.history, count, signal: ctx.signal }) : [];
   const turnHits = p.turns ? await mem.retriever.searchTurns(p.query, { sessions, limit: p.limit, signal: ctx.signal }) : [];
   return quick(env, p, { memoryHits, turnHits }, count, "", relPath);
 }
@@ -151,26 +160,27 @@ function quick(env: ToolEnv, p: SearchParams, found: { memoryHits: Hit[]; turnHi
   let left = p.budget;
   if (relPath !== undefined && p.memory) {
     // `path` also brings the rules in force there, root first (§6.8.5)
-    const rules = mem.delivery.rulesAt(relPath).filter((r) => r.ref.node.status === "active" && !memoryHits.some((h) => h.ref.node.id === r.ref.node.id));
+    const owner = mem.projects.at(p.projectRoot)!;
+    const rules = owner.delivery.rulesAt(relPath).filter((r) => (!p.scopes || p.scopes.includes(r.ref.scope)) && r.ref.node.status === "active" && !memoryHits.some((h) => h.ref.node.id === r.ref.node.id));
     if (rules.length) {
       const lines: string[] = [];
       for (const r of rules) {
         const line = `${r.at || "(repo)"}: ${r.ref.node.severity ? `${r.ref.node.severity.toUpperCase()} ` : ""}${captionLine(r.ref)}`;
         if (estimateTokens(lines.join("\n")) + estimateTokens(line) > Math.floor(p.budget / 4)) break;
         lines.push(line);
-        deliveries.push({ id: `m:${r.ref.node.id}`, kind: "card", channel: "search", nodeIds: [r.ref.node.id], scope: r.ref.scope, text: r.ref.node.title, signature: r.ref.node.signature, full: false });
+        deliveries.push({ id: `m:${r.ref.node.id}`, kind: "card", channel: "search", nodeIds: [r.ref.node.id], scope: r.ref.scope, projectRoot: p.projectRoot, text: r.ref.node.title, signature: r.ref.node.signature, full: false });
       }
-      sections.push(`Rules in force at ${relPath || "the repository root"}:\n${lines.join("\n")}`);
+      sections.push(`Rules in force at ${owner !== mem ? owner.project.root + "/" : ""}${relPath || "the repository root"}:\n${lines.join("\n")}`);
       left -= estimateTokens(sections[0]!);
     }
   }
   let cards: ReturnType<typeof renderCards> | null = null;
   if (memoryHits.length) {
-    cards = renderCards(memoryHits.map((h) => h.ref), mem.graph, mem.paths, { budgetTokens: Math.max(100, left - turnShare), history: p.history });
+    cards = renderCards(memoryHits.map((h) => h.ref), mem.graph, mem.paths, { budgetTokens: Math.max(100, left - turnShare), projects: mem.projects, scopes: p.scopes, history: p.history });
     if (cards.text) {
       sections.push(`Memory:\n${cards.text}${cards.omitted ? `\n(+${cards.omitted} more: narrow the query or raise budget_tokens)` : ""}`);
       left -= estimateTokens(cards.text);
-      for (const s of cards.shown) deliveries.push({ id: `m:${s.ref.node.id}`, kind: "card", channel: "search", nodeIds: [s.ref.node.id], scope: s.ref.scope, text: s.full ? s.ref.node.text : s.ref.node.title, signature: s.ref.node.signature, full: s.full });
+      for (const s of cards.shown) deliveries.push({ id: `m:${s.ref.node.id}`, kind: "card", channel: "search", nodeIds: [s.ref.node.id], scope: s.ref.scope, projectRoot: s.ref.projectRoot, text: s.full ? s.ref.node.text : s.ref.node.title, signature: s.ref.node.signature, full: s.full });
     }
   }
   let turns: ReturnType<typeof renderTurns> | null = null;
@@ -191,7 +201,7 @@ function quick(env: ToolEnv, p: SearchParams, found: { memoryHits: Hit[]; turnHi
     mode: "quick",
     memory: (cards?.shown ?? []).map((s) => {
       const h = memoryHits.find((x) => x.ref.node.id === s.ref.node.id);
-      return { id: `m:${s.ref.node.id}`, scope: scopeLabel(s.ref.scope), layer: s.ref.node.layer, kind: s.ref.node.kind, urgency: s.ref.node.urgency, score: h ? Math.round(h.score * 1000) / 1000 : undefined, asOf: day(s.ref.node.validFrom ?? s.ref.node.createdAt), full: s.full };
+      return { id: `m:${s.ref.node.id}`, scope: scopeLabel(s.ref.scope), project_root: s.ref.scope === "project" ? s.ref.projectRoot ?? mem.project.root : undefined, layer: s.ref.node.layer, kind: s.ref.node.kind, urgency: s.ref.node.urgency, score: h ? Math.round(h.score * 1000) / 1000 : undefined, asOf: day(s.ref.node.validFrom ?? s.ref.node.createdAt), full: s.full };
     }),
     turns: (turns?.shown ?? []).map((s) => ({ id: s.row.id, kind: s.row.kind, session: s.row.session, at: s.row.at, score: Math.round((turnHits.find((h) => h.row.id === s.row.id)?.score ?? 0) * 1000) / 1000 })),
     deliveries: count ? deliveries : [],

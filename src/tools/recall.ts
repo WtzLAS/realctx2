@@ -69,8 +69,9 @@ export async function runRecall(env: ToolEnv, raw: Record<string, unknown>, ctx:
   const done = (text: string, details: Record<string, unknown>) => ok(text, { id: id.full, ...details, deliveries: count ? deliveries : [] });
 
   if (id.type === "m") {
-    const mem = env.memory;
-    const ref = mem?.graph.get(id.id);
+    const found = env.memory?.projects.find(id.id, str(raw.project_root));
+    const mem = found?.memory ?? env.memory;
+    const ref = found?.ref;
     if (!mem || !ref) {
       const aliases = mem?.graph.aliasesOf(id.id) ?? [];
       if (aliases.length) return fail(`[${id.full}] was re-keyed after an ID collision: see ${aliases.map((a) => `[m:${a.node.id}]`).join(", ")}.`);
@@ -83,9 +84,9 @@ export async function runRecall(env: ToolEnv, raw: Record<string, unknown>, ctx:
       mem.accounting.bump(ref.scope, ref.node.id, "expanded", 1);
       mem.accounting.touch(ref.scope, ref.node.id);
     }
-    deliveries.push({ id: id.full, kind: "card", channel: "recall", nodeIds: [ref.node.id], scope: ref.scope, text: ref.node.text, signature: ref.node.signature, full: true });
+    deliveries.push({ id: id.full, kind: "card", channel: "recall", nodeIds: [ref.node.id], scope: ref.scope, projectRoot: ref.projectRoot, text: ref.node.text, signature: ref.node.signature, full: true });
     const out = paged((n, of) => (of > 1 ? `[${id.full} · page ${n}/${of}]` : ""), text, page, lookingFor);
-    return done(out.text.replace(/^\n/, ""), { type: "memory", scope: ref.scope, page: out.page, pages: out.pages });
+    return done(out.text.replace(/^\n/, ""), { type: "memory", scope: ref.scope, project_root: ref.projectRoot, page: out.page, pages: out.pages });
   }
 
   if (id.type === "t") {
@@ -131,7 +132,7 @@ export async function runRecall(env: ToolEnv, raw: Record<string, unknown>, ctx:
       deliveries.push({ id: id.full, kind: "archive", channel: "recall", text: out.text });
       return done(out.text, { type: "raw", session: env.sessionId, entry: entries[at]!.id, page: out.page, pages: out.pages });
     }
-    return fail(`[${id.full}] is not in this machine's turn index. Raw-turn IDs are valid only on the machine that recorded them; an ID from a shared memory's provenance may be from another machine.`);
+    return fail(`[${id.full}] is not in this machine's turn index. Raw-turn IDs are valid only on the machine that recorded them.`);
   }
 
   // o: a stored oversized tool output (§5.4.6)

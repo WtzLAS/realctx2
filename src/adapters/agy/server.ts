@@ -144,7 +144,7 @@ export class AgyServer {
       output: this.o.output,
       tools: () => this.mcpTools(),
       instructions: () =>
-        "realctx2 manages long-term memory (global, project-personal, and project-shared) and searchable earlier turns. Use search to look through memory and earlier turns; recall opens an ID; inspect shows evidence and provenance; remember stores durable knowledge; forget retires wrong or obsolete memories.",
+        "realctx2 manages long-term memory (global, local project) and searchable earlier turns. Use search to look through memory and earlier turns; recall opens an ID; inspect shows evidence and provenance; remember stores durable knowledge; forget retires wrong or obsolete memories.",
     });
     if (this.aux) return;
     this.socket = socketPath(this.env.PLUGIN_DATA, process.pid);
@@ -302,7 +302,7 @@ export class AgyServer {
       name: "command",
       title: "realctx2 command",
       description:
-        "Run a /realctx2 memory management command (status, doctor, search, inspect, review, remember, forget, ingest, maintain, rules, paths, export, share, compact, reverify, calibrate, policy, pin, unpin, urgency, restore, git). Use when the user invokes /realctx2 or asks to inspect or manage realctx2 memory.",
+        "Run a /realctx2 memory management command (status, doctor, search, inspect, review, remember, forget, ingest, maintain, rules, paths, export, compact, reverify, calibrate, policy, pin, unpin, urgency, restore). Use when the user invokes /realctx2 or asks to inspect or manage realctx2 memory.",
       inputSchema: {
         type: "object",
         properties: {
@@ -496,7 +496,7 @@ export class AgyServer {
     const { host, adapter } = s;
     const engine = host.engine;
     const mem = host.memory;
-    const rel = (p: string, cwd?: string) => mem?.paths.rel(p, cwd) ?? null;
+    const rel = (p: string, cwd?: string) => mem?.projects.eventPath(p, cwd) ?? null;
 
     switch (event) {
       case "SessionStart": {

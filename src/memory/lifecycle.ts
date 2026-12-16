@@ -319,7 +319,6 @@ export class Lifecycle {
   // ───────────── explicit forgetting (§6.5.6)
   /**
    * Retire (default) or purge a memory. No confirmation: it acts at once.
-   * `byAgent` enforces the shared-scope restriction on purges.
    */
   forget(ref: ScopedNode, reason: string, opts: { purge?: boolean; byAgent?: boolean } = {}): ForgetOutcome {
     const g = this.s.graph;
@@ -327,20 +326,14 @@ export class Lifecycle {
     if (!g.writable(scope)) return { status: "refused", ref, message: `the ${scope} store is read-only here` };
     const sd = g.sd(scope);
     const nowIso = this.s.clock().toISOString();
-    let purge = opts.purge === true;
-    let message: string | undefined;
-    if (purge && scope === "shared" && opts.byAgent) {
-      // a shared purge writes a non-lagged snapshot that strands teammates' in-flight updates (§7.10)
-      purge = false;
-      message = `Retired instead of purged: a permanent purge of shared memory must be run by the user with \`/realctx2 forget m:${node.id} --purge\`.`;
-    }
+    const purge = opts.purge === true;
     if (!purge) {
-      if (node.status === "archived") return { status: "already", ref, message };
+      if (node.status === "archived") return { status: "already", ref };
       sd.patchNode(node.id, { status: "archived", statusReason: `retired: ${reason}`.slice(0, 300), statusAt: nowIso });
       g.setEdgesActive({ scope, node: sd.getNode(node.id)! }, false);
       g.commit(scope, "retire");
       g.syncIndex(scope);
-      return { status: "retired", ref: { scope, node: sd.getNode(node.id)! }, message };
+      return { status: "retired", ref: { scope, node: sd.getNode(node.id)! } };
     }
     const cascade = this.purgeOne(scope, node, reason, nowIso);
     g.commit(scope, "purge");

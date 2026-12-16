@@ -12,7 +12,7 @@ import { cleanupTmp, initRepo, node, rng, tmp } from "./helpers/fixtures.ts";
 
 afterAll(cleanupTmp);
 
-function put(w: World, over: Partial<MemoryNode> & { id: string }, scope: "personal" | "shared" = "personal"): MemoryNode {
+function put(w: World, over: Partial<MemoryNode> & { id: string }, scope: "project" | "global" = "project"): MemoryNode {
   const created = over.createdAt ?? new Date(w.now.t - 5 * DAY).toISOString();
   w.graph.sd(scope).insertNode(node({ createdAt: created, lastAccessAt: created, strength: { base: { v: 0.6, t: created }, events: [] }, ...over }));
   return w.graph.sd(scope).getNode(over.id)!;
@@ -31,8 +31,8 @@ const no = (_e: unknown, qs: Array<{ name: string }>) => Object.fromEntries(qs.m
 const act = (over: Partial<Action>): Action => ({ operator: "abstract", candidate: 0, k: 2, p: 0, m: 2, dimension: "categorical", frame: "temporal_to_causal", ...over });
 
 function link(w: World, a: string, rel: Parameters<World["graph"]["link"]>[1], b: string, weight = 0.8): void {
-  const sd = w.graph.sd("personal");
-  w.graph.link({ scope: "personal", node: sd.getNode(a)! }, rel, { scope: "personal", node: sd.getNode(b)! }, { w: weight });
+  const sd = w.graph.sd("project");
+  w.graph.link({ scope: "project", node: sd.getNode(a)! }, rel, { scope: "project", node: sd.getNode(b)! }, { w: weight });
 }
 
 function cluster(w: World): void {
@@ -43,7 +43,7 @@ function cluster(w: World): void {
   link(w, "fact0001", "derived-from", "episode1");
   link(w, "fact0002", "derived-from", "episode1");
   link(w, "fact0003", "derived-from", "episode1");
-  w.graph.commit("personal");
+  w.graph.commit("project");
   w.graph.syncIndexes();
 }
 
@@ -51,34 +51,34 @@ describe("query cache and fitness (§6.6.4–§6.6.5)", () => {
   it("keeps the last 200 unique queries per scope, first in first out, on disk", () => {
     const file = join(tmp(), "querycache.jsonl");
     const qc = new QueryCache(file, 3);
-    for (const q of ["a", "b", "a", "c", "d"]) qc.add(q, "personal");
-    qc.add("shared one", "shared");
-    expect(qc.for("personal")).toEqual(["b", "c", "d"]);
-    expect(new QueryCache(file, 3).for("personal")).toEqual(["b", "c", "d"]);
-    expect(new QueryCache(file, 3).for("shared")).toEqual(["shared one"]);
+    for (const q of ["a", "b", "a", "c", "d"]) qc.add(q, "project");
+    qc.add("global one", "global");
+    expect(qc.for("project")).toEqual(["b", "c", "d"]);
+    expect(new QueryCache(file, 3).for("project")).toEqual(["b", "c", "d"]);
+    expect(new QueryCache(file, 3).for("global")).toEqual(["global one"]);
   });
 
   it("scores Q as mean top-3 activation over queries that activate something", async () => {
     const w = world({ cwd: initRepo() });
     cluster(w);
     const e = evo(w);
-    expect((await e.quality("personal")).Q).toBe(0); // empty cache
-    e.caches.record("navigation awaited", ["personal"]);
-    e.caches.record("nothing matches zzzqqq", ["personal"]);
-    const q = await e.quality("personal");
+    expect((await e.quality("project")).Q).toBe(0); // empty cache
+    e.caches.record("navigation awaited", ["project"]);
+    e.caches.record("nothing matches zzzqqq", ["project"]);
+    const q = await e.quality("project");
     // seed fact0001 = 1; episode1 one hop away = 0.8·0.5; facts 2 and 3 two hops away = 0.16
     expect(q.Q).toBeCloseTo((1 + 0.4 + 0.16) / 3, 6);
     expect(q.hitRate).toBe(0.5);
-    const st = e.stats("personal");
+    const st = e.stats("project");
     expect(st).toMatchObject({ nodes: 4, edges: 3, short: 2, long: 2, components: 1 });
     expect(st.crossLayerShare).toBeCloseTo(2 / 3);
     expect(e.cost(st)).toBeCloseTo(4 / 1000 + 1.0 * (3 / 12) + 0.1 * st.meanPathLength);
-    expect(e.features("personal", st, q, e.candidates("personal"), []).length).toBe(FEATURE_DIM);
+    expect(e.features("project", st, q, e.candidates("project"), []).length).toBe(FEATURE_DIM);
     w.close();
   });
 
   it("computes strategic efficacy from regret, prediction error and diversity", () => {
-    const mk = (operator: Action["operator"], U: number, Uhat: number): Attempt => ({ at: "", scope: "personal", s: [], a: act({ operator }), actor: "rules", U, Uhat, committed: true });
+    const mk = (operator: Action["operator"], U: number, Uhat: number): Attempt => ({ at: "", scope: "project", s: [], a: act({ operator }), actor: "rules", U, Uhat, committed: true });
     const window = [mk("abstract", 0.2, 0.1), mk("abstract", 0.0, 0.1), mk("bridge", -0.05, 0.0), mk("bridge", -0.05, 0.05)];
     const regret = (Math.max(0, 0.1 - 0.2) + (0.1 - 0.0) + (0.1 + 0.05) + (0.1 + 0.05)) / 4;
     const predErr = (0.1 + 0.1 + 0.05 + 0.1) / 4;
@@ -91,15 +91,15 @@ describe("strategy operators (§6.6.2)", () => {
     const w = world({ cwd: initRepo() });
     cluster(w);
     const e = evo(w);
-    e.caches.record("why do tests flake", ["personal"]);
+    e.caches.record("why do tests flake", ["project"]);
     w.decision.fallback = yes;
     w.aux.on("evo.operator", (task) => ({ kind: "concept", title: "UI tests flake on unawaited async work", text: "UI tests flake when asynchronous work (navigation, network, cookies) is not awaited before asserting.", redundant: [task.data[1]!.label.split(" ")[1], "nonexistent"] }));
-    const cands = e.candidates("personal");
+    const cands = e.candidates("project");
     expect(cands.abstract.map((c) => c.seed.id)).toContain("episode1");
-    const a = await e.attempt("personal", { round: 0, used: { abstract: 0, refine: 0, bridge: 0, reframe: 0 }, recent: [] });
+    const a = await e.attempt("project", { round: 0, used: { abstract: 0, refine: 0, bridge: 0, reframe: 0 }, recent: [] });
     expect(a).toMatchObject({ actor: "rules", committed: true });
     expect(a!.a.operator).toBe("abstract");
-    const concept = w.graph.active(["personal"]).find((r) => r.node.kind === "concept")!;
+    const concept = w.graph.active(["project"]).find((r) => r.node.kind === "concept")!;
     expect(concept.node).toMatchObject({ origin: "operator", layer: "long" }); // total attributed use of members ≥ 3? no: 2 — but half the members are long-term
     const members = w.graph.neighbors(concept, { rels: ["generalizes"] }).map((n) => n.other.node.id).sort();
     expect(members.length).toBeGreaterThanOrEqual(3);
@@ -110,11 +110,11 @@ describe("strategy operators (§6.6.2)", () => {
     const e2 = evo(w2);
     w2.decision.fallback = yes;
     w2.aux.on("evo.operator", () => ({ kind: "concept", title: "Flaky UI tests", text: "UI tests flake on unawaited async work.", redundant: ["fact0002", "fact0003", "fact0001"] }));
-    const c2 = e2.candidates("personal");
+    const c2 = e2.candidates("project");
     const idx = c2.abstract.findIndex((c) => c.seed.id === "episode1");
-    const res = await (e2 as any).abstract("personal", c2.abstract[idx], act({ p: 0.5, k: 2 }));
+    const res = await (e2 as any).abstract("project", c2.abstract[idx], act({ p: 0.5, k: 2 }));
     expect(res.committed).toBe(true);
-    const archived = w2.graph.all(["personal"]).filter((r) => r.node.status === "archived");
+    const archived = w2.graph.all(["project"]).filter((r) => r.node.status === "archived");
     expect(archived.length).toBe(2); // at most half of the four members
     expect(archived[0]!.node.statusReason).toMatch(/^abstracted into m:/);
     w.close();
@@ -127,13 +127,13 @@ describe("strategy operators (§6.6.2)", () => {
     const e = evo(w);
     w.decision.on("evo.check", no);
     w.aux.on("evo.operator", () => ({ kind: "concept", title: "Wrong", text: "All tests are slow because of Docker." }));
-    const before = w.graph.active(["personal"]).length;
-    const a = await e.attempt("personal", { round: 0, used: { abstract: 0, refine: 0, bridge: 0, reframe: 0 }, recent: [] });
+    const before = w.graph.active(["project"]).length;
+    const a = await e.attempt("project", { round: 0, used: { abstract: 0, refine: 0, bridge: 0, reframe: 0 }, recent: [] });
     expect(a).toMatchObject({ committed: false, vetoed: true, U: NON_COMMIT_U });
-    expect(w.graph.active(["personal"]).length).toBe(before);
+    expect(w.graph.active(["project"]).length).toBe(before);
     // fail-safe without a decision model: veto
     w.decision.isAvailable = false;
-    const b = await e.attempt("personal", { round: 0, used: { abstract: 0, refine: 0, bridge: 0, reframe: 0 }, recent: [] });
+    const b = await e.attempt("project", { round: 0, used: { abstract: 0, refine: 0, bridge: 0, reframe: 0 }, recent: [] });
     expect(b).toMatchObject({ committed: false, vetoed: true });
     expect(new EvolutionLog(w.layout.evolutionDir).attempts().length).toBe(2);
     w.close();
@@ -147,22 +147,22 @@ describe("strategy operators (§6.6.2)", () => {
     put(w, { id: "leaf0002", text: "Migrations are in packages/api/migrations." });
     put(w, { id: "leaf0003", text: "The on-call rota is in PagerDuty." });
     for (const leaf of ["leaf0001", "leaf0002", "leaf0003"]) link(w, leaf, "part-of", "hub00001", 0.9);
-    w.graph.commit("personal");
+    w.graph.commit("project");
     w.graph.syncIndexes();
     const e = evo(w);
-    e.caches.record("how to deploying the API build image migrations", ["personal"]);
-    const c = e.candidates("personal");
+    e.caches.record("how to deploying the API build image migrations", ["project"]);
+    const c = e.candidates("project");
     expect(c.refine).toEqual([]); // already has part-of children: not refined again
     // remove the structural marker and try again
-    for (const edge of w.graph.sd("personal").allEdges()) w.graph.sd("personal").patchEdge(edge.id, { rel: "analogous-to" });
-    const c2 = e.candidates("personal");
+    for (const edge of w.graph.sd("project").allEdges()) w.graph.sd("project").patchEdge(edge.id, { rel: "analogous-to" });
+    const c2 = e.candidates("project");
     expect(c2.refine[0]!.hub.id).toBe("hub00001");
     w.aux.on("evo.operator", () => ({ children: [{ title: "Build the image", text: "Deploying the API starts by building the image." }, { title: "Run the migrations", text: "After the build, run the migrations; if they fail, roll back the image and page the on-call engineer." }, { title: "Roll the pods", text: "Finally roll the pods." }] }));
     w.decision.on("evo.check", yes);
     w.decision.on("evo.refine_map", (_e, qs) => Object.fromEntries(qs.map((q) => [q.name, { child1: 0.8, child0: 0.1 }])));
-    const res = await (e as any).refine("personal", c2.refine[0], act({ operator: "refine", m: 3, dimension: "temporal" }));
+    const res = await (e as any).refine("project", c2.refine[0], act({ operator: "refine", m: 3, dimension: "temporal" }));
     expect(res).toMatchObject({ committed: true });
-    const sd = w.graph.sd("personal");
+    const sd = w.graph.sd("project");
     const kids = sd.allEdges().filter((x) => x.rel === "part-of" && x.dst === "hub00001").map((x) => sd.getNode(x.src)!);
     expect(kids.length).toBe(3);
     expect(sd.allEdges().filter((x) => x.rel === "precedes").length).toBe(2); // temporal: an ordered chain
@@ -177,19 +177,19 @@ describe("strategy operators (§6.6.2)", () => {
     put(w, { id: "bridge0a", text: "The payments worker retries failed Stripe charges with backoff." });
     put(w, { id: "bridge0b", text: "The payments worker retries failed Stripe refunds with backoff." });
     put(w, { id: "bridge0c", text: "Office plants need watering on Mondays." });
-    w.graph.commit("personal");
+    w.graph.commit("project");
     w.graph.syncIndexes();
     await w.sim.embedNodes(w.graph);
     const e = evo(w);
-    const c = e.candidates("personal");
+    const c = e.candidates("project");
     expect(c.bridge.length).toBe(1);
     expect([c.bridge[0]!.a.id, c.bridge[0]!.b.id].sort()).toEqual(["bridge0a", "bridge0b"]);
     w.aux.on("evo.operator", () => ({ rel: "analogous-to", direction: "a_to_b" }));
     w.decision.on("evo.check", yes);
-    const res = await (e as any).bridge("personal", c.bridge[0], act({ operator: "bridge" }));
+    const res = await (e as any).bridge("project", c.bridge[0], act({ operator: "bridge" }));
     expect(res.committed).toBe(true);
-    expect(w.graph.sd("personal").allEdges().map((x) => x.rel)).toEqual(["analogous-to"]);
-    expect(e.candidates("personal").bridge).toEqual([]); // now adjacent
+    expect(w.graph.sd("project").allEdges().map((x) => x.rel)).toEqual(["analogous-to"]);
+    expect(e.candidates("project").bridge).toEqual([]); // now adjacent
     w.close();
   });
 
@@ -200,19 +200,19 @@ describe("strategy operators (§6.6.2)", () => {
     put(w, { id: "step0003", text: "The autoscaler added pods." });
     link(w, "step0001", "precedes", "step0002");
     link(w, "step0002", "precedes", "step0003");
-    w.graph.commit("personal");
+    w.graph.commit("project");
     const e = evo(w);
-    const c = e.candidates("personal");
+    const c = e.candidates("project");
     expect(c.reframe[0]!.path.map((n) => n.id)).toEqual(["step0001", "step0002", "step0003"]);
     w.decision.on("evo.check", yes);
-    const nodesBefore = w.graph.sd("personal").nodeCount();
-    expect((await (e as any).reframe("personal", c.reframe[0], act({ operator: "reframe", frame: "causal_to_temporal" }))).committed).toBe(false); // no causes edges to rewrite
-    expect((await (e as any).reframe("personal", c.reframe[0], act({ operator: "reframe", frame: "temporal_to_causal" }))).committed).toBe(true);
-    expect(w.graph.sd("personal").allEdges().map((x) => `${x.src} ${x.rel} ${x.dst}`).sort()).toEqual(["step0001 causes step0002", "step0002 causes step0003"]);
-    const c2 = e.candidates("personal");
-    await (e as any).reframe("personal", c2.reframe[0], act({ operator: "reframe", frame: "effect_cause" }));
-    expect(w.graph.sd("personal").allEdges().map((x) => `${x.src} ${x.rel} ${x.dst}`).sort()).toEqual(["step0002 causes step0001", "step0003 causes step0002"]);
-    expect(w.graph.sd("personal").nodeCount()).toBe(nodesBefore);
+    const nodesBefore = w.graph.sd("project").nodeCount();
+    expect((await (e as any).reframe("project", c.reframe[0], act({ operator: "reframe", frame: "causal_to_temporal" }))).committed).toBe(false); // no causes edges to rewrite
+    expect((await (e as any).reframe("project", c.reframe[0], act({ operator: "reframe", frame: "temporal_to_causal" }))).committed).toBe(true);
+    expect(w.graph.sd("project").allEdges().map((x) => `${x.src} ${x.rel} ${x.dst}`).sort()).toEqual(["step0001 causes step0002", "step0002 causes step0003"]);
+    const c2 = e.candidates("project");
+    await (e as any).reframe("project", c2.reframe[0], act({ operator: "reframe", frame: "effect_cause" }));
+    expect(w.graph.sd("project").allEdges().map((x) => `${x.src} ${x.rel} ${x.dst}`).sort()).toEqual(["step0002 causes step0001", "step0003 causes step0002"]);
+    expect(w.graph.sd("project").nodeCount()).toBe(nodesBefore);
     w.close();
   });
 });
@@ -226,17 +226,17 @@ describe("fusion (§6.6.1)", () => {
     put(w, { id: "dup00003", text: "The staging database lives on host db-staging port 5433 now.", createdAt: created(4), strength: { base: { v: 0.7, t: new Date(w.now.t).toISOString() }, events: [] } });
     put(w, { id: "tooold01", text: "The staging database lives on host db-staging port 5433 always.", createdAt: created(40) }); // outside the 7-day window
     put(w, { id: "other001", text: "Completely different topic about fonts." });
-    w.graph.commit("personal");
+    w.graph.commit("project");
     w.graph.syncIndexes();
     await w.sim.embedNodes(w.graph);
     const e = evo(w);
     w.aux.on("write.merge", () => ({ title: "Staging database host and port", text: "The staging database lives on host db-staging, port 5433." }));
     // preservation below 0.8 rejects the fusion
     w.decision.on("evo.fusion", () => ({ preserves: 0.7 }));
-    expect(await e.fusion("personal")).toMatchObject({ clusters: 1, fused: [], rejected: 1 });
-    expect(w.graph.active(["personal"]).length).toBe(5);
+    expect(await e.fusion("project")).toMatchObject({ clusters: 1, fused: [], rejected: 1 });
+    expect(w.graph.active(["project"]).length).toBe(5);
     w.decision.on("evo.fusion", () => ({ preserves: 0.95 }));
-    const report = await e.fusion("personal");
+    const report = await e.fusion("project");
     expect(report.fused.length).toBe(1);
     const fused = w.graph.get(report.fused[0]!)!.node;
     // fused strength: max + 0.5·variance; fused decay: λ_base / (1 + log|C|)
@@ -247,7 +247,7 @@ describe("fusion (§6.6.1)", () => {
     expect(fused.counters.used).toBe(2); // use history moves with the members
     for (const id of ["dup00001", "dup00002", "dup00003"]) expect(w.graph.get(id)!.node).toMatchObject({ status: "archived", statusReason: `fused into m:${fused.id}` });
     expect(w.graph.get("tooold01")!.node.status).toBe("active");
-    expect(w.graph.sd("personal").allEdges().filter((x) => x.rel === "part-of" && x.dst === fused.id).length).toBe(3);
+    expect(w.graph.sd("project").allEdges().filter((x) => x.rel === "part-of" && x.dst === fused.id).length).toBe(3);
     // verdicts feed threshold calibration
     expect(w.sim.calibration("dense")!.pairs.filter((p) => p.name === "fusion").map((p) => p.ok)).toEqual([false, true]);
     w.close();
@@ -261,7 +261,7 @@ describe("policy (§6.6.3, §6.6.6)", () => {
     put(w, { id: "step0001", text: "The cache was disabled." });
     put(w, { id: "step0002", text: "Latency tripled." });
     link(w, "step0001", "precedes", "step0002");
-    w.graph.commit("personal");
+    w.graph.commit("project");
     w.graph.syncIndexes();
     const e = evo(w);
     let asked: string[] = [];
@@ -270,7 +270,7 @@ describe("policy (§6.6.3, §6.6.6)", () => {
       return { operator: { reframe: 0.97, abstract: 0.03 }, "cand.reframe": { c0: 1 }, "cand.abstract": { c0: 1 }, k: { "1": 1 }, p: { "0": 1 }, m: { "2": 1 }, dimension: { causal: 1 }, frame: { temporal_to_causal: 1 } };
     });
     w.decision.on("evo.check", yes);
-    const a = await e.attempt("personal", { round: 0, used: { abstract: 0, refine: 0, bridge: 0, reframe: 0 }, recent: [] });
+    const a = await e.attempt("project", { round: 0, used: { abstract: 0, refine: 0, bridge: 0, reframe: 0 }, recent: [] });
     expect(asked).toEqual(["operator", "cand.abstract", "cand.bridge", "cand.reframe", "k", "p", "m", "dimension", "frame"]); // refine has no candidate: it is masked out
     expect(a).toMatchObject({ actor: "teacher", committed: true });
     expect(a!.a).toMatchObject({ operator: "reframe", frame: "temporal_to_causal", dimension: "causal" });
@@ -279,17 +279,17 @@ describe("policy (§6.6.3, §6.6.6)", () => {
     // an emulated (uncalibrated) decision model is not a teacher: the rule schedule takes over
     w.decision.isCalibrated = false;
     w.aux.on("evo.operator", () => ({ kind: "concept", title: "t", text: "Tests flake on unawaited async work." }));
-    const b = await e.attempt("personal", { round: 0, used: { abstract: 0, refine: 0, bridge: 0, reframe: 0 }, recent: [] });
+    const b = await e.attempt("project", { round: 0, used: { abstract: 0, refine: 0, bridge: 0, reframe: 0 }, recent: [] });
     expect(b!.actor).toBe("rules");
     w.close();
   });
 
-  it("runs hygiene, then attempts; shared scope at most once a day; propose mode commits nothing", async () => {
+  it("runs independent hygiene and strategy passes for global and project", async () => {
     const repo = initRepo();
     const w = world({ cwd: repo, cfg: { evolution: { attemptsPerPass: 3 } } });
-    for (const scope of ["personal", "shared"] as const) {
-      put(w, { id: `step000${scope === "shared" ? 3 : 1}`, text: "The cache was disabled." }, scope);
-      put(w, { id: `step000${scope === "shared" ? 4 : 2}`, text: "Latency tripled." }, scope);
+    for (const scope of ["project", "global"] as const) {
+      put(w, { id: `step000${scope === "global" ? 3 : 1}`, text: "The cache was disabled." }, scope);
+      put(w, { id: `step000${scope === "global" ? 4 : 2}`, text: "Latency tripled." }, scope);
       const sd = w.graph.sd(scope);
       const ids = sd.allNodes().map((n) => n.id).sort();
       w.graph.link({ scope, node: sd.getNode(ids[0]!)! }, "precedes", { scope, node: sd.getNode(ids[1]!)! }, { w: 0.8 });
@@ -298,31 +298,19 @@ describe("policy (§6.6.3, §6.6.6)", () => {
     w.decision.isCalibrated = false; // rule schedule
     w.decision.fallback = yes;
     const e = evo(w);
-    const p = await e.pass("personal");
-    expect(p.hygiene!.scope).toBe("personal");
+    const p = await e.pass("project");
+    expect(p.hygiene!.scope).toBe("project");
     expect(p.attempts.map((a) => [a.a.operator, a.committed])).toEqual([["reframe", true]]); // one candidate, used once
-    const s1 = await e.pass("shared");
+    const s1 = await e.pass("global");
     expect(s1.attempts.length).toBe(1);
-    put(w, { id: "step0005", text: "Pods were added." }, "shared");
-    const sd = w.graph.sd("shared");
-    w.graph.link({ scope: "shared", node: sd.getNode("step0004")! }, "precedes", { scope: "shared", node: sd.getNode("step0005")! });
-    w.graph.commit("shared");
-    expect((await e.pass("shared")).attempts).toEqual([]); // second strategy pass the same day
-    w.now.t += DAY + 1000;
-    const w2cfg = w.cfg.evolution;
-    w2cfg.sharedStrategy = "propose";
-    const edgesBefore = sd.allEdges().map((x) => x.rel).sort();
-    const s3 = await e.pass("shared");
-    expect(s3.attempts[0]).toMatchObject({ committed: false, U: NON_COMMIT_U });
-    expect(sd.allEdges().map((x) => x.rel).sort()).toEqual(edgesBefore);
-    expect(e.log.proposals().length).toBeGreaterThan(0);
-    w2cfg.sharedStrategy = "off";
-    w.now.t += DAY + 1000;
-    expect((await e.pass("shared")).attempts).toEqual([]);
+    put(w, { id: "step0005", text: "Pods were added." }, "global");
+    const sd = w.graph.sd("global");
+    w.graph.link({ scope: "global", node: sd.getNode("step0004")! }, "precedes", { scope: "global", node: sd.getNode("step0005")! });
+    w.graph.commit("global");
     // an aborted pass stops cleanly
     const ac = new AbortController();
     ac.abort();
-    expect((await e.pass("personal", { signal: ac.signal, hygiene: false })).stopped).toBe("aborted");
+    expect((await e.pass("project", { signal: ac.signal, hygiene: false })).stopped).toBe("aborted");
     w.close();
   });
 
@@ -339,7 +327,7 @@ describe("policy (§6.6.3, §6.6.6)", () => {
     const window: Attempt[] = [];
     for (let i = 0; i < 400; i++) {
       const a = sampleFromDist(teacher, masks, rand)!;
-      const attempt: Attempt = { at: "", scope: "personal", s, a, actor: "teacher", teacher, U: a.operator === "bridge" ? 0.2 : -0.05, Uhat: policy.predict(s, a), committed: true };
+      const attempt: Attempt = { at: "", scope: "project", s, a, actor: "teacher", teacher, U: a.operator === "bridge" ? 0.2 : -0.05, Uhat: policy.predict(s, a), committed: true };
       policy.record(attempt, masks, hyper, window);
       window.push(attempt);
       if (i === 250) expect(policy.state.phase).toBe("T0");
@@ -359,7 +347,7 @@ describe("policy (§6.6.3, §6.6.6)", () => {
     expect(share).toBeLessThan(0.28);
     expect(policy.teacherTurn(Math.log(4) * 0.95, Math.log(4))).toEqual({ teacher: true, ab: false, fallback: true });
     // graduation: over randomized A/B decisions the MLP beats the teacher with separated intervals
-    const ab = (actor: "mlp" | "teacher", U: number): Attempt => ({ at: "", scope: "personal", s, a: act({ operator: "bridge" }), actor, ab: true, U, Uhat: U, committed: true });
+    const ab = (actor: "mlp" | "teacher", U: number): Attempt => ({ at: "", scope: "project", s, a: act({ operator: "bridge" }), actor, ab: true, U, Uhat: U, committed: true });
     const w2: Attempt[] = [];
     for (let i = 0; i < 200; i++) w2.push(i % 2 ? ab("mlp", 0.3 + (i % 5) * 0.01) : ab("teacher", 0.1 + (i % 5) * 0.01));
     for (let i = 0; i < 8; i++) policy.record(ab("mlp", 0.3), masks, hyper, w2);

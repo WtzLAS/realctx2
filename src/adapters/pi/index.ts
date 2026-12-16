@@ -474,7 +474,7 @@ class PiExtension {
     this.flushBash();
     const own = this.isOwn(event.toolName);
     const mem = host.memory;
-    const pathEvent = own || !mem ? undefined : pathEventOf(event.toolName, event.input, { cwd: ctx.cwd, rel: (p, cwd) => mem.paths.rel(p, cwd) });
+    const pathEvent = own || !mem ? undefined : pathEventOf(event.toolName, event.input, { cwd: ctx.cwd, rel: (p, cwd) => mem.projects.eventPath(p, cwd) });
     if (this.events.size > 500) this.events.clear();
     this.events.set(event.toolCallId, pathEvent);
     const res = await host.engine.onToolCall({ toolCallId: event.toolCallId, event: pathEvent, nested: !!event.parentToolCallId, own });
@@ -491,8 +491,8 @@ class PiExtension {
     if (!own && !pathEvent && mem && event.details) {
       pathEvent = resultPathEventOf(event.toolName, event.details, {
         cwd: ctx.cwd,
-        rel: (p, cwd) => mem.paths.rel(p, cwd),
-        exists: (rel) => mem.paths.exists(rel),
+        rel: (p, cwd) => mem.projects.eventPath(p, cwd),
+        exists: (rel) => mem.projects.eventPathExists(rel),
       });
     }
     const deliveries = own ? ((event.details as { deliveries?: PendingDelivery[] } | undefined)?.deliveries ?? undefined) : undefined;
@@ -793,7 +793,7 @@ class PiExtension {
       "user_bash",
       this.safe("user_bash", (e, ctx) => {
         const mem = this.host?.memory;
-        const ev = mem ? pathEventOf("bash", { command: e.command }, { cwd: e.cwd || ctx.cwd, rel: (p, cwd) => mem.paths.rel(p, cwd) }) : undefined;
+        const ev = mem ? pathEventOf("bash", { command: e.command }, { cwd: e.cwd || ctx.cwd, rel: (p, cwd) => mem.projects.eventPath(p, cwd) }) : undefined;
         if (ev) this.pendingBash.push(ev);
         return undefined; // never intercepts: pi runs the command
       }),

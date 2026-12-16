@@ -15,7 +15,7 @@ const T0 = "2026-11-01T00:00:00.000Z";
 const at = (days: number) => new Date(Date.parse(T0) + days * DAY);
 const mk = (over: Partial<MemoryNode> = {}) => node({ id: "aaaaaaaa", createdAt: T0, lastAccessAt: T0, strength: { base: { v: 1, t: T0 }, events: [] }, ...over });
 
-function put(w: World, scope: "personal" | "shared" | "global", over: Partial<MemoryNode> & { id: string }): MemoryNode {
+function put(w: World, scope: "project" | "global", over: Partial<MemoryNode> & { id: string }): MemoryNode {
   const created = over.createdAt ?? new Date(w.now.t).toISOString();
   w.graph.sd(scope).insertNode(node({ createdAt: created, lastAccessAt: created, strength: { base: { v: 0.6, t: created }, events: [] }, ...over }));
   return w.graph.sd(scope).getNode(over.id)!;
@@ -102,16 +102,16 @@ describe("importance, Memory Worth and retention", () => {
 
   it("discounts short→long edges in centrality but not in activation", async () => {
     const w = world({ cwd: initRepo() });
-    const longNode = put(w, "personal", { id: "longlong", layer: "long", text: "Established architecture knowledge about the queue." });
+    const longNode = put(w, "project", { id: "longlong", layer: "long", text: "Established architecture knowledge about the queue." });
     for (let i = 0; i < 4; i++) {
-      const note = put(w, "personal", { id: `note000${i}`, text: `Fresh note ${i} citing the queue architecture.` });
-      w.graph.link({ scope: "personal", node: note }, "derived-from", { scope: "personal", node: longNode }, { w: 1 });
+      const note = put(w, "project", { id: `note000${i}`, text: `Fresh note ${i} citing the queue architecture.` });
+      w.graph.link({ scope: "project", node: note }, "derived-from", { scope: "project", node: longNode }, { w: 1 });
     }
-    const peerA = put(w, "personal", { id: "peeraaaa", layer: "long", text: "Another established fact about retries." });
-    const peerB = put(w, "personal", { id: "peerbbbb", layer: "long", text: "A third established fact about backoff." });
-    w.graph.link({ scope: "personal", node: peerA }, "causes", { scope: "personal", node: peerB }, { w: 1 });
-    w.graph.commit("personal");
-    const c = w.graph.centrality("personal");
+    const peerA = put(w, "project", { id: "peeraaaa", layer: "long", text: "Another established fact about retries." });
+    const peerB = put(w, "project", { id: "peerbbbb", layer: "long", text: "A third established fact about backoff." });
+    w.graph.link({ scope: "project", node: peerA }, "causes", { scope: "project", node: peerB }, { w: 1 });
+    w.graph.commit("project");
+    const c = w.graph.centrality("project");
     // four transient citations (4 × 0.25 = 1.0) count no more than one long-term edge
     expect(c.get("longlong")).toBeCloseTo(c.get("peeraaaa")!, 6);
     expect(c.get("longlong")).toBe(1);
@@ -126,24 +126,24 @@ describe("importance, Memory Worth and retention", () => {
 describe("hygiene and the forgetting pass (§6.5.2, §6.5.4)", () => {
   it("starts a remembered memory short-term, leaves it there until it earns the long-term layer", async () => {
     const w = world({ cwd: initRepo() });
-    const [r] = await new MemoryWriter(w).write([{ text: "The staging database runs Postgres 16.", origin: "explicit", scope: "personal", urgency: "passive" }]);
+    const [r] = await new MemoryWriter(w).write([{ text: "The staging database runs Postgres 16.", origin: "explicit", scope: "project", urgency: "passive" }]);
     const cur = () => w.graph.get(r!.id!)!.node;
     expect(cur()).toMatchObject({ layer: "short", pinned: false, origin: "explicit" });
     // the first hygiene passes move nothing: no demotion seconds after the write, no promotion without use
     const life = new Lifecycle(w);
-    expect(life.hygiene("personal")).toMatchObject({ promoted: [], demoted: [] });
+    expect(life.hygiene("project")).toMatchObject({ promoted: [], demoted: [] });
     w.now.t += 2 * DAY;
-    expect(life.hygiene("personal")).toMatchObject({ promoted: [], demoted: [] });
+    expect(life.hygiene("project")).toMatchObject({ promoted: [], demoted: [] });
     expect(cur().layer).toBe("short");
     expect(cur().strength.events.filter((e) => e.kind === "layer")).toEqual([]);
     // attributed use in three sessions, mostly with good outcomes: the fast track promotes it
-    for (const [name, by] of [["used", 3], ["usedSuccess", 3], ["useSessions", 3]] as const) w.graph.sd("personal").incCounter(cur().id, name, by);
-    w.graph.commit("personal");
-    expect(life.hygiene("personal").promoted).toEqual([cur().id]);
+    for (const [name, by] of [["used", 3], ["usedSuccess", 3], ["useSessions", 3]] as const) w.graph.sd("project").incCounter(cur().id, name, by);
+    w.graph.commit("project");
+    expect(life.hygiene("project").promoted).toEqual([cur().id]);
     expect(cur().layer).toBe("long");
     expect(cur().strength.events.at(-1)).toMatchObject({ kind: "layer", layer: "long" });
     // a pinned memory is long-term from the start
-    const [p] = await new MemoryWriter(w).write([{ text: "Always answer in British English.", kind: "preference", origin: "explicit", scope: "personal", urgency: "hint", pin: true }]);
+    const [p] = await new MemoryWriter(w).write([{ text: "Always answer in British English.", kind: "preference", origin: "explicit", scope: "project", urgency: "hint", pin: true }]);
     expect(w.graph.get(p!.id!)!.node).toMatchObject({ layer: "long", pinned: true });
     w.close();
   });
@@ -152,16 +152,16 @@ describe("hygiene and the forgetting pass (§6.5.2, §6.5.4)", () => {
     const w = world({ cwd: initRepo() });
     const old = new Date(w.now.t - 60 * DAY).toISOString();
     const recentUse = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `u${i}`, t: new Date(w.now.t - i * DAY).toISOString(), kind: "reinforce" as const, value: 1 }));
-    put(w, "personal", { id: "promote1", layer: "short", lastAccessAt: new Date(w.now.t).toISOString(), strength: { base: { v: 0.6, t: old }, events: recentUse(8) } }); // I ≈ 0.3·8/9·… + 0.3 → needs relevance too
-    put(w, "personal", { id: "demote01", layer: "long", createdAt: old, lastAccessAt: old });
-    put(w, "personal", { id: "pinned01", layer: "long", pinned: true, createdAt: old, lastAccessAt: old });
-    put(w, "personal", { id: "worthy01", layer: "long", createdAt: old, lastAccessAt: old, counters: { ...mk().counters, usedSuccess: 4, used: 4 } });
-    put(w, "personal", { id: "fasttrak", layer: "short", createdAt: old, lastAccessAt: old, counters: { ...mk().counters, usedSuccess: 3, used: 3, useSessions: 3 } });
-    put(w, "personal", { id: "middle01", layer: "long", createdAt: old, lastAccessAt: new Date(w.now.t - 2 * DAY).toISOString() }); // 0.3 ≤ I < 0.7: inside the hysteresis band
+    put(w, "project", { id: "promote1", layer: "short", lastAccessAt: new Date(w.now.t).toISOString(), strength: { base: { v: 0.6, t: old }, events: recentUse(8) } }); // I ≈ 0.3·8/9·… + 0.3 → needs relevance too
+    put(w, "project", { id: "demote01", layer: "long", createdAt: old, lastAccessAt: old });
+    put(w, "project", { id: "pinned01", layer: "long", pinned: true, createdAt: old, lastAccessAt: old });
+    put(w, "project", { id: "worthy01", layer: "long", createdAt: old, lastAccessAt: old, counters: { ...mk().counters, usedSuccess: 4, used: 4 } });
+    put(w, "project", { id: "fasttrak", layer: "short", createdAt: old, lastAccessAt: old, counters: { ...mk().counters, usedSuccess: 3, used: 3, useSessions: 3 } });
+    put(w, "project", { id: "middle01", layer: "long", createdAt: old, lastAccessAt: new Date(w.now.t - 2 * DAY).toISOString() }); // 0.3 ≤ I < 0.7: inside the hysteresis band
     // relevance to recent intent purposes lifts importance
-    w.graph.handle("personal").index!.addPurpose("p1", `memory promote1`, new Date(w.now.t).toISOString());
-    w.graph.commit("personal");
-    const report = new Lifecycle(w).hygiene("personal");
+    w.graph.handle("project").index!.addPurpose("p1", `memory promote1`, new Date(w.now.t).toISOString());
+    w.graph.commit("project");
+    const report = new Lifecycle(w).hygiene("project");
     const layer = (id: string) => w.graph.get(id)!.node.layer;
     expect(report.promoted.sort()).toEqual(["fasttrak", "promote1"]);
     expect(report.demoted).toEqual(["demote01"]);
@@ -175,7 +175,7 @@ describe("hygiene and the forgetting pass (§6.5.2, §6.5.4)", () => {
     expect(demoted.strength.events.at(-1)).toMatchObject({ kind: "layer", layer: "short" });
     expect(w.graph.get("promote1")!.node.importance).toBeGreaterThanOrEqual(0.7);
     // a second pass right away changes nothing (hysteresis gap)
-    const again = new Lifecycle(w).hygiene("personal");
+    const again = new Lifecycle(w).hygiene("project");
     expect([...again.promoted, ...again.demoted]).toEqual([]);
     w.close();
   });
@@ -184,32 +184,32 @@ describe("hygiene and the forgetting pass (§6.5.2, §6.5.4)", () => {
     const w = world({ cwd: initRepo() });
     const old = new Date(w.now.t - 120 * DAY).toISOString();
     const base = { createdAt: old, lastAccessAt: old, layer: "short" as const, createdTurn: 0 };
-    put(w, "personal", { id: "weak0001", ...base, text: "weak note one" });
-    put(w, "personal", { id: "pinned01", ...base, pinned: true, layer: "long" });
-    put(w, "personal", { id: "longterm", ...base, layer: "long", counters: { ...mk().counters, usedSuccess: 5, used: 5 } }); // LML is never forgotten directly
-    put(w, "personal", { id: "highmw01", ...base, counters: { ...mk().counters, usedSuccess: 4, used: 4 } });
-    put(w, "personal", { id: "deliverd", ...base, lastDeliveredAt: new Date(w.now.t - 2 * DAY).toISOString() });
-    put(w, "personal", { id: "brandnew", layer: "short", strength: { base: { v: 0.01, t: new Date(w.now.t - DAY).toISOString() }, events: [] }, createdAt: new Date(w.now.t - DAY).toISOString() });
-    const head = put(w, "personal", { id: "chainhed", ...base });
-    const tail = put(w, "personal", { id: "chainold", ...base, text: "superseded fact" });
-    w.graph.link({ scope: "personal", node: head }, "supersedes", { scope: "personal", node: tail });
-    const member = put(w, "personal", { id: "onlyevid", ...base, evidence: [{ quote: "q", source: { type: "file", ref: "a.ts" }, verified: true }] });
-    const concept = put(w, "personal", { id: "concept1", ...base, kind: "concept", layer: "long", pinned: true });
-    w.graph.link({ scope: "personal", node: concept }, "generalizes", { scope: "personal", node: member });
+    put(w, "project", { id: "weak0001", ...base, text: "weak note one" });
+    put(w, "project", { id: "pinned01", ...base, pinned: true, layer: "long" });
+    put(w, "project", { id: "longterm", ...base, layer: "long", counters: { ...mk().counters, usedSuccess: 5, used: 5 } }); // LML is never forgotten directly
+    put(w, "project", { id: "highmw01", ...base, counters: { ...mk().counters, usedSuccess: 4, used: 4 } });
+    put(w, "project", { id: "deliverd", ...base, lastDeliveredAt: new Date(w.now.t - 2 * DAY).toISOString() });
+    put(w, "project", { id: "brandnew", layer: "short", strength: { base: { v: 0.01, t: new Date(w.now.t - DAY).toISOString() }, events: [] }, createdAt: new Date(w.now.t - DAY).toISOString() });
+    const head = put(w, "project", { id: "chainhed", ...base });
+    const tail = put(w, "project", { id: "chainold", ...base, text: "superseded fact" });
+    w.graph.link({ scope: "project", node: head }, "supersedes", { scope: "project", node: tail });
+    const member = put(w, "project", { id: "onlyevid", ...base, evidence: [{ quote: "q", source: { type: "file", ref: "a.ts" }, verified: true }] });
+    const concept = put(w, "project", { id: "concept1", ...base, kind: "concept", layer: "long", pinned: true });
+    w.graph.link({ scope: "project", node: concept }, "generalizes", { scope: "project", node: member });
     // two verified members under one unverified active concept: when both fall below threshold
     // in the same pass, the first becomes dormant and the last remaining one is archived under it
-    const m2a = put(w, "personal", { id: "dual0001", ...base, evidence: [{ quote: "q1", source: { type: "file", ref: "b.ts" }, verified: true }] });
-    const m2b = put(w, "personal", { id: "dual0002", ...base, evidence: [{ quote: "q2", source: { type: "file", ref: "c.ts" }, verified: true }] });
-    const concept2 = put(w, "personal", { id: "concept2", ...base, kind: "concept", layer: "long", pinned: true });
-    w.graph.link({ scope: "personal", node: concept2 }, "generalizes", { scope: "personal", node: m2a });
-    w.graph.link({ scope: "personal", node: concept2 }, "generalizes", { scope: "personal", node: m2b });
-    const neighbor = put(w, "personal", { id: "neighbor", ...base, layer: "long", pinned: true });
-    w.graph.link({ scope: "personal", node: w.graph.get("weak0001")!.node }, "precedes", { scope: "personal", node: neighbor });
-    w.graph.sd("personal").incTurns(5000);
-    w.graph.commit("personal");
+    const m2a = put(w, "project", { id: "dual0001", ...base, evidence: [{ quote: "q1", source: { type: "file", ref: "b.ts" }, verified: true }] });
+    const m2b = put(w, "project", { id: "dual0002", ...base, evidence: [{ quote: "q2", source: { type: "file", ref: "c.ts" }, verified: true }] });
+    const concept2 = put(w, "project", { id: "concept2", ...base, kind: "concept", layer: "long", pinned: true });
+    w.graph.link({ scope: "project", node: concept2 }, "generalizes", { scope: "project", node: m2a });
+    w.graph.link({ scope: "project", node: concept2 }, "generalizes", { scope: "project", node: m2b });
+    const neighbor = put(w, "project", { id: "neighbor", ...base, layer: "long", pinned: true });
+    w.graph.link({ scope: "project", node: w.graph.get("weak0001")!.node }, "precedes", { scope: "project", node: neighbor });
+    w.graph.sd("project").incTurns(5000);
+    w.graph.commit("project");
     w.graph.syncIndexes();
     const life = new Lifecycle(w);
-    const report = life.hygiene("personal");
+    const report = life.hygiene("project");
     expect(report.forgettingRan).toBe(true);
     expect(report.dormant.sort()).toEqual(["chainold", "dual0001", "weak0001"]);
     expect(report.archived.sort()).toEqual(["dual0002", "onlyevid"]); // archived under its concept instead of going dormant
@@ -217,23 +217,23 @@ describe("hygiene and the forgetting pass (§6.5.2, §6.5.4)", () => {
     expect(w.graph.get("dual0002")!.node.statusReason).toBe("forgetting: kept under m:concept2");
     for (const id of ["pinned01", "longterm", "highmw01", "deliverd", "brandnew", "chainhed"]) expect(w.graph.get(id)!.node.status, id).toBe("active");
     // edges are kept, but inactive; dormant nodes leave default retrieval but stay reachable by ID
-    expect(w.graph.sd("personal").allEdges().find((e) => e.src === "weak0001")!.active).toBe(false);
+    expect(w.graph.sd("project").allEdges().find((e) => e.src === "weak0001")!.active).toBe(false);
     expect((await new Retriever(w).retrieve("weak note one")).map((h) => h.ref.node.id)).not.toContain("weak0001");
     expect(w.graph.get("weak0001")!.node.status).toBe("dormant");
     // the pass is due daily or every 400 scope turns, whichever comes first
-    put(w, "personal", { id: "weak0002", ...base, text: "weak note two" });
-    w.graph.commit("personal");
-    expect(life.hygiene("personal").forgettingRan).toBe(false);
-    w.graph.sd("personal").incTurns(400);
-    expect(life.hygiene("personal").dormant).toEqual(["weak0002"]);
+    put(w, "project", { id: "weak0002", ...base, text: "weak note two" });
+    w.graph.commit("project");
+    expect(life.hygiene("project").forgettingRan).toBe(false);
+    w.graph.sd("project").incTurns(400);
+    expect(life.hygiene("project").dormant).toEqual(["weak0002"]);
     // revived by an exact re-statement: structure comes back, and the revival is counted
-    const [merged] = await new MemoryWriter(w).write([{ text: "weak note one", origin: "harvest", scope: "personal", urgency: "passive" }]);
+    const [merged] = await new MemoryWriter(w).write([{ text: "weak note one", origin: "harvest", scope: "project", urgency: "passive" }]);
     expect(merged).toMatchObject({ status: "merged", id: "weak0001" });
     expect(w.graph.get("weak0001")!.node.flags).toContain("revived");
-    expect(w.graph.sd("personal").allEdges().find((e) => e.src === "weak0001")!.active).toBe(true);
+    expect(w.graph.sd("project").allEdges().find((e) => e.src === "weak0001")!.active).toBe(true);
     // dormant → archived after 30 days unrevived
     w.now.t += 31 * DAY;
-    expect(life.hygiene("personal").archived).toContain("weak0002");
+    expect(life.hygiene("project").archived).toContain("weak0002");
     expect(w.graph.get("weak0002")!.node.status).toBe("archived");
     w.close();
   });
@@ -242,24 +242,24 @@ describe("hygiene and the forgetting pass (§6.5.2, §6.5.4)", () => {
     const w = world({ cwd: initRepo(), cfg: { memory: { caps: { short: 6 } } } });
     const old = new Date(w.now.t - 20 * DAY).toISOString();
     // ten middling nodes: R ≈ 0.35·0.86 + 0 + 0 + 0.2·turnDecay — spread by creation turn
-    for (let i = 0; i < 10; i++) put(w, "personal", { id: `node000${i}`, layer: "short", createdAt: old, lastAccessAt: new Date(w.now.t - (60 + i * 15) * DAY).toISOString(), createdTurn: 0, strength: { base: { v: 1, t: new Date(w.now.t - DAY).toISOString() }, events: [] } });
-    w.graph.sd("personal").incTurns(4000);
-    w.graph.commit("personal");
-    const report = new Lifecycle(w).hygiene("personal");
+    for (let i = 0; i < 10; i++) put(w, "project", { id: `node000${i}`, layer: "short", createdAt: old, lastAccessAt: new Date(w.now.t - (60 + i * 15) * DAY).toISOString(), createdTurn: 0, strength: { base: { v: 1, t: new Date(w.now.t - DAY).toISOString() }, events: [] } });
+    w.graph.sd("project").incTurns(4000);
+    w.graph.commit("project");
+    const report = new Lifecycle(w).hygiene("project");
     expect(report.overCap.short).toBe(true);
     // 0.10 forgets one node, 0.15 four more: five remain, under the cap of six, so 0.20 is never tried
     expect(report.threshold).toBe(0.15);
     expect(report.dormant.length).toBe(5);
-    expect(w.graph.active(["personal"]).length).toBe(5);
+    expect(w.graph.active(["project"]).length).toBe(5);
     w.close();
   });
 
   it("makes Memory Worth low-value nodes dormant and flags them for review", () => {
     const w = world({ cwd: initRepo() });
     const old = new Date(w.now.t - 10 * DAY).toISOString();
-    put(w, "personal", { id: "lowvalue", layer: "short", createdAt: old, lastAccessAt: new Date(w.now.t).toISOString(), strength: { base: { v: 1, t: new Date(w.now.t).toISOString() }, events: [] }, counters: { ...mk().counters, usedSuccess: 0.5, usedFailure: 5, used: 5.5 } });
-    w.graph.commit("personal");
-    const report = new Lifecycle(w).hygiene("personal");
+    put(w, "project", { id: "lowvalue", layer: "short", createdAt: old, lastAccessAt: new Date(w.now.t).toISOString(), strength: { base: { v: 1, t: new Date(w.now.t).toISOString() }, events: [] }, counters: { ...mk().counters, usedSuccess: 0.5, usedFailure: 5, used: 5.5 } });
+    w.graph.commit("project");
+    const report = new Lifecycle(w).hygiene("project");
     expect(report.lowValue).toEqual(["lowvalue"]);
     expect(w.graph.get("lowvalue")!.node).toMatchObject({ status: "dormant", flags: ["low-value"] });
     w.close();
@@ -269,8 +269,8 @@ describe("hygiene and the forgetting pass (§6.5.2, §6.5.4)", () => {
 describe("explicit forgetting (§6.5.6, §7.10)", () => {
   it("retires at once and restores", async () => {
     const w = world({ cwd: initRepo() });
-    put(w, "personal", { id: "retireme", text: "The legacy importer uses XML." });
-    w.graph.commit("personal");
+    put(w, "project", { id: "retireme", text: "The legacy importer uses XML." });
+    w.graph.commit("project");
     w.graph.syncIndexes();
     const life = new Lifecycle(w);
     const out = life.forget(w.graph.get("retireme")!, "obsolete since the JSON importer");
@@ -285,13 +285,13 @@ describe("explicit forgetting (§6.5.6, §7.10)", () => {
   it("purges: out of retrieval and indexes at once, out of the files at the flush, undoable until then", async () => {
     const w = world({ cwd: initRepo() });
     const secret = "the admin passphrase is correct-horse-battery";
-    const target = put(w, "personal", { id: "purgeme1", text: secret, evidence: [{ quote: "passphrase correct-horse-battery was pasted", source: { type: "session", ref: "r:aaaaaaaa" }, verified: true }] });
-    const derived = put(w, "personal", { id: "derived1", text: "A fact derived only from the purged note." });
-    const independent = put(w, "personal", { id: "indep001", text: "Derived, but with its own verified evidence.", evidence: [{ quote: "own", source: { type: "file", ref: "x" }, verified: true }] });
-    w.graph.link({ scope: "personal", node: derived }, "derived-from", { scope: "personal", node: target });
-    w.graph.link({ scope: "personal", node: independent }, "derived-from", { scope: "personal", node: target });
+    const target = put(w, "project", { id: "purgeme1", text: secret, evidence: [{ quote: "passphrase correct-horse-battery was pasted", source: { type: "session", ref: "r:aaaaaaaa" }, verified: true }] });
+    const derived = put(w, "project", { id: "derived1", text: "A fact derived only from the purged note." });
+    const independent = put(w, "project", { id: "indep001", text: "Derived, but with its own verified evidence.", evidence: [{ quote: "own", source: { type: "file", ref: "x" }, verified: true }] });
+    w.graph.link({ scope: "project", node: derived }, "derived-from", { scope: "project", node: target });
+    w.graph.link({ scope: "project", node: independent }, "derived-from", { scope: "project", node: target });
     w.turns!.addRaw({ session: "s", harness: "pi", entryId: "e1", at: T0, text: "user: the passphrase correct-horse-battery was pasted here", seq: 0 });
-    w.graph.commit("personal");
+    w.graph.commit("project");
     w.graph.flush();
     w.graph.syncIndexes();
     expect(treeContains(w.home, "correct-horse-battery").length).toBeGreaterThan(0);
@@ -316,16 +316,14 @@ describe("explicit forgetting (§6.5.6, §7.10)", () => {
     again.close();
   });
 
-  it("refuses an agent's purge of shared memory and retires instead", () => {
+  it("allows local project purges and undo", () => {
     const w = world({ cwd: initRepo() });
-    put(w, "shared", { id: "sharedmm", text: "A shared convention." });
-    w.graph.commit("shared");
+    put(w, "project", { id: "sharedmm", text: "A shared convention." });
+    w.graph.commit("project");
     const life = new Lifecycle(w);
     const out = life.forget(w.graph.get("sharedmm")!, "wrong", { purge: true, byAgent: true });
-    expect(out.status).toBe("retired");
-    expect(out.message).toMatch(/\/realctx2 forget m:sharedmm --purge/);
-    expect(w.graph.handle("shared").store.pendingPurge.size).toBe(0);
-    // the user's own command may purge shared memory
+    expect(out.status).toBe("purged");
+    expect(w.graph.handle("project").store.pendingPurge.size).toBe(1);
     life.restore("sharedmm");
     expect(life.forget(w.graph.get("sharedmm")!, "wrong", { purge: true }).status).toBe("purged");
     w.close();
@@ -335,13 +333,13 @@ describe("explicit forgetting (§6.5.6, §7.10)", () => {
 describe("accounting and escalation (§6.7, §6.10.4)", () => {
   it("writes the session's batch once, with reinforcement and review flags", () => {
     const w = world({ cwd: initRepo() });
-    const n = put(w, "personal", { id: "usedmem1", text: "A useful procedure.", kind: "procedure" });
-    w.graph.commit("personal");
+    const n = put(w, "project", { id: "usedmem1", text: "A useful procedure.", kind: "procedure" });
+    w.graph.commit("project");
     const acc = w.accounting;
-    acc.bump("personal", "usedmem1", "delivered", 1);
-    acc.use("personal", n, 0.7, "success");
-    acc.use("personal", n, 0.9, "failure");
-    acc.bump("personal", "usedmem1", "harm", 1.2);
+    acc.bump("project", "usedmem1", "delivered", 1);
+    acc.use("project", n, 0.7, "success");
+    acc.use("project", n, 0.9, "failure");
+    acc.bump("project", "usedmem1", "harm", 1.2);
     acc.turn();
     acc.turn();
     expect(w.graph.get("usedmem1")!.node.counters.used).toBe(0); // nothing written before the flush
@@ -353,26 +351,26 @@ describe("accounting and escalation (§6.7, §6.10.4)", () => {
     expect(after.lastAccessAt).toBe(new Date(w.now.t).toISOString());
     expect(after.lastDeliveredAt).toBe(new Date(w.now.t).toISOString());
     expect(after.flags).toContain("harm");
-    expect(w.graph.sd("personal").turns()).toBe(2);
+    expect(w.graph.sd("project").turns()).toBe(2);
     expect(w.graph.sd("global").turns()).toBe(2);
     w.close();
   });
 
   it("escalates one level per two violations, needs a trigger for immediate, and respects user overrides", () => {
     const w = world({ cwd: initRepo() });
-    const rule = (id: string, over: Partial<MemoryNode> = {}) => put(w, "personal", { id, kind: "rule", severity: "must", urgency: "caption", urgencyBy: "decision", text: `rule ${id}`, ...over });
+    const rule = (id: string, over: Partial<MemoryNode> = {}) => put(w, "project", { id, kind: "rule", severity: "must", urgency: "caption", urgencyBy: "decision", text: `rule ${id}`, ...over });
     rule("rule0001", { triggers: { commands: ["git push --force*"] } });
     rule("rule0002", { urgency: "hint" }); // no trigger: cannot become immediate
     rule("rule0003", { urgencyBy: "user" });
-    put(w, "personal", { id: "fact0001", kind: "fact", urgency: "caption", text: "facts cannot be broken" });
-    w.graph.commit("personal");
+    put(w, "project", { id: "fact0001", kind: "fact", urgency: "caption", text: "facts cannot be broken" });
+    w.graph.commit("project");
     const violate = (id: string, level: "caption" | "hint" | "immediate", p: number) => {
-      w.accounting.bump("personal", id, `violations_${level}`, p);
-      w.accounting.bump("personal", id, "violated", p);
+      w.accounting.bump("project", id, `violations_${level}`, p);
+      w.accounting.bump("project", id, "violated", p);
       return w.accounting.flush(w.graph, w.cfg).escalations;
     };
     expect(violate("rule0001", "caption", 0.9)).toEqual([]); // 0.9 < 2
-    expect(violate("rule0001", "caption", 1.2)).toEqual([{ scope: "personal", id: "rule0001", from: "caption", to: "hint", action: "escalate" }]);
+    expect(violate("rule0001", "caption", 1.2)).toEqual([{ scope: "project", id: "rule0001", from: "caption", to: "hint", action: "escalate" }]);
     let n = w.graph.get("rule0001")!.node;
     expect(n).toMatchObject({ urgency: "hint", urgencyBy: "escalation" });
     expect(n.flags).toContain("escalated");
@@ -389,7 +387,7 @@ describe("accounting and escalation (§6.7, §6.10.4)", () => {
     expect(w.graph.get("rule0003")!.node).toMatchObject({ urgency: "caption", urgencyBy: "user" });
     expect(violate("fact0001", "caption", 5)).toEqual([]);
     // a user override that lowers urgency to a visited level starts from a baseline, not from the old count
-    const sd = w.graph.sd("personal");
+    const sd = w.graph.sd("project");
     const cur = w.graph.get("rule0001")!.node;
     sd.patchNode("rule0001", { urgency: "caption", urgencyBy: "user", violationsBaseline: { ...cur.violationsBaseline, caption: cur.counters.violations_caption } });
     expect(escalation(w.graph.get("rule0001")!.node, w.cfg).action).toBe("none");
@@ -398,7 +396,7 @@ describe("accounting and escalation (§6.7, §6.10.4)", () => {
 
   it("revives archived nodes into the short-term layer", () => {
     const w = world({ cwd: initRepo() });
-    put(w, "personal", { id: "archived", layer: "long", status: "archived", statusReason: "retired: test" });
+    put(w, "project", { id: "archived", layer: "long", status: "archived", statusReason: "retired: test" });
     expect(reviveNode(w.graph, w.graph.get("archived")!, new Date(w.now.t))).toBe(true);
     expect(w.graph.get("archived")!.node).toMatchObject({ status: "active", layer: "short" });
     void testConfig;

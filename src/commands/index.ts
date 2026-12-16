@@ -40,19 +40,18 @@ interface Sub {
 }
 
 export const SUBCOMMANDS: Record<string, Sub> = {
-  status: { usage: "status", help: "Window, occupancy, open intents, consolidations, providers, spend, uncommitted shared files", run: (h, io) => status.status(h, io) },
+  status: { usage: "status", help: "Window, occupancy, open intents, consolidations, providers, spend, local stores", run: (h, io) => status.status(h, io) },
   settings: { usage: "settings [category]", help: "Open the interactive settings screen (endpoints, context, memory, index & storage, tools)", run: (h, io, r) => openSettingsCmd(h, io, r) },
   stack: { usage: "stack", help: "The intent stack, with regions and their token sizes", run: (h, io) => status.stack(h, io) },
   tree: { usage: "tree [<t: id>]", help: "The message tree under a consolidation, or the whole session's", run: (h, io, r) => status.tree(h, io, parseArgs(r).positional[0]) },
-  search: { usage: "search <query> [--history] [--project]", help: "Search memories and turns, with scores, layers, scopes and urgency", run: (h, io, r) => memory.search(h, io, parseArgs(r)) },
-  inspect: { usage: "inspect <id>", help: "Details of any ID", run: (h, io, r) => memory.inspect(h, io, parseArgs(r)) },
+  search: { usage: "search <query> [--history] [--project] [--project-root <dir>]", help: "Search memories and turns, with scores, layers, scopes and urgency", run: (h, io, r) => memory.search(h, io, parseArgs(r, ["project-root"])) },
+  inspect: { usage: "inspect <id> [--project-root <dir>]", help: "Details of any ID", run: (h, io, r) => memory.inspect(h, io, parseArgs(r, ["project-root"])) },
   review: { usage: "review [--low-value | --harm | --conflicts | --escalations | --stale-rules | --actor <id>] | review approve|dismiss <id>", help: "Review queue: browse pending items and their details; approve, dismiss, edit, pin or forget", valued: ["actor"], run: (h, io, r) => reviews.review(h, io, parseArgs(r, ["actor"])) },
-  remember: { usage: "remember <text> [--scope …] [--kind …] [--severity …] [--urgency …] [--path …] [--command …]", help: "Add an explicit, pinned memory", valued: ["scope", "kind", "severity", "urgency", "path", "command"], run: (h, io, r) => memory.rememberCmd(h, io, parseArgs(r, ["scope", "kind", "severity", "urgency", "path", "command"])) },
+  remember: { usage: "remember <text> [--scope global|project] [--project-root <dir>] [--merge-from <id,id,…>] [--kind …] [--severity …] [--urgency …] [--path …] [--command …]", help: "Add an explicit, pinned memory", valued: ["project-root", "merge-from", "scope", "kind", "severity", "urgency", "path", "command"], run: (h, io, r) => memory.rememberCmd(h, io, parseArgs(r, ["project-root", "merge-from", "scope", "kind", "severity", "urgency", "path", "command"])) },
   forget: { usage: "forget <id | query> [--purge] [--reason <text>]", help: "Retire a memory, or purge it with --purge. Acts at once.", valued: ["reason"], run: (h, io, r) => memory.forgetCmd(h, io, parseArgs(r, ["reason"])) },
   urgency: { usage: "urgency <id> <immediate | hint | caption | passive>", help: "Set a memory's urgency; the user's choice is final", run: (h, io, r) => memory.urgency(h, io, parseArgs(r)) },
   pin: { usage: "pin <target>", help: "Protect a memory from automatic forgetting", run: (h, io, r) => memory.pin(h, io, parseArgs(r), true) },
   unpin: { usage: "unpin <target>", help: "Remove that protection", run: (h, io, r) => memory.pin(h, io, parseArgs(r), false) },
-  share: { usage: "share [--commit]", help: "Flush pending shared changes now, and optionally commit .pi/realctx2/ only", run: (h, io, r) => store.share(h, io, parseArgs(r)) },
   maintain: { usage: "maintain [scope]", help: "Run a maintenance pass now", long: true, run: (h, io, r) => store.maintain(h, io, parseArgs(r)) },
   policy: { usage: "policy", help: "EvoDisco phase, recent U and E, agreement with the teacher, operator mix", run: (h, io) => status.policy(h, io) },
   doctor: { usage: "doctor", help: "Check providers, calibration, tool names, stores, instruction files, indexes and secrets", run: (h, io) => status.doctor(h, io) },
@@ -65,7 +64,6 @@ export const SUBCOMMANDS: Record<string, Sub> = {
   calibrate: { usage: "calibrate [model]", help: "Recalibrate similarity thresholds for an embedding model", long: true, run: (h, io, r) => memory.calibrate(h, io, parseArgs(r)) },
   reverify: { usage: "reverify [id | --all]", help: "Re-verify memories against the code now", long: true, run: (h, io, r) => memory.reverify(h, io, parseArgs(r)) },
   uninstall: { usage: "uninstall", help: "Restore the Claude Code settings realctx2 changed", run: (h, io) => store.uninstall(h, io) },
-  git: { usage: "git install-hooks | git lfs | git fix-gitignore", help: "Install optional git hooks; move shared files to Git LFS; un-ignore .pi/realctx2/ in .gitignore", run: (h, io, r) => store.git(h, io, parseArgs(r)) },
 };
 
 /** The subcommand a command line names, when it is one of the long ones (ingest, maintain, reverify, calibrate). */

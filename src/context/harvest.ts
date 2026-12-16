@@ -74,7 +74,7 @@ export class Harvester {
       title: record.sidecar.outcome_summary || undefined,
       kind: "episode",
       origin: "harvest",
-      defaultScope: "personal",
+      defaultScope: "project",
       artifacts: [...record.sidecar.artifacts, ...record.sidecar.state_changes].slice(0, 32),
       evaluation: record.outcome === "success" ? "good" : record.outcome === "failure" ? "bad" : "neutral",
       provenance: { sessionId: this.sessionId, turnId: record.id, entryIds },
@@ -82,14 +82,29 @@ export class Harvester {
       sourceTexts: [body],
     };
     void this.track(
-      mem.writer.write([candidate]).then((res) => {
+      this.write(mem, [candidate]).then((res) => {
         const r = res[0];
-        if (r?.id && r.scope && (r.status === "created" || r.status === "merged")) {
+        if (r?.id && !r.projectRoot && r.scope && (r.status === "created" || r.status === "merged")) {
           this.lastEpisode = { scope: r.scope, id: r.id };
           if (intentId) this.episodes.set(intentId, this.lastEpisode);
         }
       }),
     ).catch(() => undefined);
+  }
+
+  /** Route only unambiguous cross-root harvests. Episode edges belong to one graph. */
+  private async write(mem: MemoryRuntime, candidates: Candidate[]) {
+    const owners = candidates.map((c) => mem.projects.harvestTarget(c.text, c.artifacts ?? []) ?? mem);
+    if (owners.every((o) => o === mem)) return mem.writer.write(candidates);
+    const results = [];
+    for (const [i, c] of candidates.entries()) {
+      const owner = owners[i]!;
+      const [r] = await owner.writer.write([owner === mem ? c : { ...c, episode: undefined, after: undefined }]);
+      if (!r) break;
+      if (owner !== mem) r.projectRoot = owner.project.root!;
+      results.push(r);
+    }
+    return results;
   }
 
   /** Each committed fold sends its knowledge items to the write path, de-duplicated by item hash. */
@@ -112,7 +127,7 @@ export class Harvester {
       episode,
     }));
     void this.track(
-      mem.writer.write(candidates).then((res) => {
+      this.write(mem, candidates).then((res) => {
         let any = false;
         const knowledge = (record.knowledge ?? []).map((k) => {
           const i = items.indexOf(k);

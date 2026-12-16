@@ -134,6 +134,23 @@ export function renderPalim(id: string, narrative: string, knowledge: KnowledgeI
   return [head, `Narrative: ${narrative.trim()}`, ...(knowledge.length ? ["Knowledge:", renderKnowledge(knowledge)] : [])].join("\n");
 }
 
+/** Waiting siblings pop in work order, not the outermost-first order of the active chain. */
+export function queuedInOrder(stack: Intent[]): Intent[] {
+  return stack.filter((i) => i.queued).reverse();
+}
+
+export function renderQueued(queued: Intent[]): string {
+  return ["Queued (next first):", ...queued.map((i, n) => `  ${n + 1}. "${i.label}" — done when: ${i.success}`)].join("\n");
+}
+
+export function renderOpenPurposes(stack: Intent[]): string {
+  const active = stack.filter((i) => !i.queued);
+  const queued = queuedInOrder(stack);
+  const lines = active.map((i, d) => `${"  ".repeat(d)}- "${i.label}". Done when: ${i.success} Give up when: ${i.failure}`);
+  if (queued.length) lines.push(renderQueued(queued));
+  return `[intent] My open purposes, outermost first:\n${lines.join("\n")}`;
+}
+
 /**
  * Post-compaction injection for append-only harnesses (§4.6.3), within a token budget:
  * open intents with their conditions, consolidated memories of closed intents (newest first,
@@ -149,9 +166,7 @@ export function renderReinjection(state: SessionState, budgetTokens: number): st
     parts.push(text);
     return true;
   };
-  if (state.stack.length) {
-    push(`[intent] My open purposes, outermost first:\n${state.stack.map((i, d) => `${"  ".repeat(d)}- "${i.label}". Done when: ${i.success} Give up when: ${i.failure}`).join("\n")}`);
-  }
+  if (state.stack.length) push(renderOpenPurposes(state.stack));
   // consolidated memories of closed intents, newest first, each with its t: ID
   const all = [...state.records.values()].sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : a.id < b.id ? 1 : -1));
   for (const r of all.filter((x) => x.kind === "precip" && x.text)) if (!push(r.text!)) break;

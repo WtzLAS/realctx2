@@ -1,15 +1,14 @@
 /**
  * The model-free worker (§6.6.8): a detached Node process started at session end, by
- * `/realctx2 maintain`, or by the optional git hooks (§7.11). It makes no model calls: aux
+ * `/realctx2 maintain`, or directly. It makes no model calls: aux
  * sessions and the decision model belong to the harness's own model access. The embedding
  * endpoints are the user's own, so embedding backlogs are fair game.
  *
  *   realctx2-worker --cwd <dir> [--project <key>] [--trusted] [--hook <name>]
  */
-import { existsSync } from "node:fs";
-import { relative } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
 import { Layout, loadConfig } from "../core/config.ts";
-import { resolveProject } from "../core/project.ts";
+import { knownProjects, projectConfigDir, resolveProject } from "../core/project.ts";
 import { Telemetry } from "../core/telemetry.ts";
 import type { DecisionClient } from "../core/types.ts";
 import { MemoryRuntime } from "../memory/runtime.ts";
@@ -36,7 +35,7 @@ export interface WorkerReport {
   hygiene?: Array<{ scope: string; dormant: number; archived: number; folded: number }>;
   droppedSessions?: string[];
   embedded?: number;
-  staged?: boolean;
+  maintainedRoots?: string[];
 }
 
 const NO_DECISIONS: DecisionClient = { decide: async () => ({}), available: () => false, calibrated: () => false };
@@ -55,54 +54,46 @@ export function parseWorkerArgs(argv: string[]): WorkerOptions {
 
 export async function runWorker(o: WorkerOptions): Promise<WorkerReport> {
   const layout = o.layout ?? new Layout();
-  const project = resolveProject(o.cwd);
+  if (o.hook) return { ran: false, reason: "legacy Git hooks are no longer needed" };
+  const report = await runOne(o, layout, false);
+  if (report.ran && o.trusted) {
+    // One worker lock per project, never nested. Do not prune another session's
+    // turn index or run Git against a moved or symlinked checkout.
+    for (const peer of knownProjects(layout)) {
+      if (!peer.trusted || peer.key === report.key) continue;
+      try {
+        if (realpathSync(peer.root) !== peer.root) continue;
+        const other = await runOne({ ...o, cwd: peer.root, project: peer.key }, layout, true);
+        if (other.ran) (report.maintainedRoots ??= []).push(peer.root);
+      } catch (e) {
+        new Telemetry(layout, false).event("worker.project_failed", { key: peer.key, error: errMsg(e) });
+      }
+    }
+  }
+  delete report.key;
+  return report;
+}
+
+async function runOne(o: WorkerOptions, layout: Layout, projectOnly: boolean): Promise<WorkerReport & { key?: string }> {
+  const project = resolveProject(o.cwd, layout);
   if (o.project && project.projectKey !== o.project) return { ran: false, reason: "the directory is not the project the worker was started for" };
-  // hooks run inside the user's own repository, which they trust by running git there
-  const trusted = o.trusted === true || !!o.hook;
-  const cfg = loadConfig(layout, project.sharedDir, trusted).config;
+  const trusted = o.trusted === true;
+  const cfg = loadConfig(layout, projectConfigDir(layout, project), trusted).config;
   // one worker per project: a second one exits (§11)
   const lock = tryLock(layout.lockFile(`worker-${project.projectKey ?? "global"}`), 15 * 60_000);
   if (!lock) return { ran: false, reason: "another worker is running for this project" };
   const telemetry = new Telemetry(layout, cfg.privacy.telemetryContent);
-  const emb = o.embed === false || o.hook ? { late: null, dense: null } : createEmbeddingClients(cfg.providers.embedding, { telemetry });
+  const emb = o.embed === false ? { late: null, dense: null } : createEmbeddingClients(cfg.providers.embedding, { telemetry });
   let mem: MemoryRuntime | null = null;
-  const report: WorkerReport = { ran: true };
+  const report: WorkerReport & { key?: string } = { ran: true, key: project.projectKey ?? undefined };
   try {
-    mem = new MemoryRuntime({ layout, cfg, cwd: o.cwd, trusted, decision: NO_DECISIONS, aux: null, late: emb.late, dense: emb.dense, telemetry, harness: "worker", project });
-    if (o.hook === "pre-commit") {
-      // pending shared changes land in the same commit as the code (§7.11)
-      if (!mem.graph.has("shared")) return { ran: true, flushed: 0 };
-      const res = mem.graph.flush({ force: true, scopes: ["shared"] });
-      report.flushed = res.filter((r) => r.kind === "update" || r.kind === "snapshot").length;
-      if (project.git && project.root && project.sharedDir && existsSync(project.sharedDir)) {
-        const rel = relative(project.root, project.sharedDir) || ".";
-        report.staged = project.git.git(["add", "--", rel]).code === 0;
-      }
-      return report;
-    }
-    if (o.hook) {
-      // post-merge, post-checkout, post-rewrite: refresh the derived index, check the compaction trigger
-      mem.graph.refresh();
-      mem.graph.syncIndexes();
-      report.compacted = [];
-      for (const scope of mem.graph.visible()) {
-        try {
-          if (mem.graph.handle(scope).store.maybeCompact()?.kind === "snapshot") {
-            report.compacted.push(scope);
-            mem.graph.syncIndex(scope);
-          }
-        } catch (e) {
-          telemetry.event("compact.failed", { scope, error: errMsg(e) });
-        }
-      }
-      return report;
-    }
+    mem = new MemoryRuntime({ layout, cfg, cwd: o.cwd, trusted, decision: NO_DECISIONS, aux: null, late: emb.late, dense: emb.dense, telemetry, harness: "worker", project, projectOnly });
     const res = mem.maintainModelFree();
     report.flushed = res.flushed;
     report.compacted = res.compacted;
     report.reconciled = res.reconcile ? { moved: res.reconcile.moved.length, deleted: res.reconcile.deleted.length } : undefined;
     report.hygiene = res.hygiene.map((h) => ({ scope: h.scope, dormant: h.dormant.length, archived: h.archived.length, folded: h.folded }));
-    report.droppedSessions = mem.dropGoneSessions(existsSync);
+    if (!projectOnly) report.droppedSessions = mem.dropGoneSessions(existsSync);
     if (emb.late || emb.dense) {
       try {
         report.embedded = (await mem.warm(AbortSignal.timeout(5 * 60_000))).embedded;

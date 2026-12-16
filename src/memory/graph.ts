@@ -1,5 +1,5 @@
 /**
- * The memory graph across scopes (§6.1, §6.2): Global, Project Personal and Project Shared,
+ * The memory graph across scopes (§6.1, §6.2): Global and Project,
  * each one Loro document with its own derived index.
  */
 import { join } from "node:path";
@@ -9,6 +9,7 @@ import type { Telemetry } from "../core/telemetry.ts";
 import type { Clock, MemoryEdge, MemoryNode, PathAnchor, Relation, ScopedNode, ScopeName } from "../core/types.ts";
 import { MemoryIndex } from "../storage/index.ts";
 import type { ScopeDoc } from "../storage/schema.ts";
+import { localizeProject } from "../storage/migrate.ts";
 import { ScopeStore } from "../storage/store.ts";
 import { errMsg } from "../util/errors.ts";
 import { freshId8, parseId } from "../util/ids.ts";
@@ -23,7 +24,7 @@ export interface GraphOptions {
   layout: Layout;
   cfg: Config;
   project: ProjectInfo;
-  /** Whether the harness trusts the project: the shared store loads only then (§7.12). */
+  /** Whether the harness trusts the project: required for importing a legacy checkout. */
   trusted: boolean;
   actorId: string;
   clock?: Clock;
@@ -31,19 +32,20 @@ export interface GraphOptions {
   readOnly?: boolean;
   /** Skip the SQLite indexes (hook fast paths that only need the documents). */
   noIndex?: boolean;
+  projectOnly?: boolean;
 }
 
 /** Precedence when facts conflict: more specific and more private wins (§6.1). */
-const SCOPE_PRECEDENCE: ScopeName[] = ["personal", "shared", "global"];
+const SCOPE_PRECEDENCE: ScopeName[] = ["project", "global"];
 
 /** Where an edge stored in `src` scope may point (§6.1). */
 function edgeAllowed(src: ScopeName, dst: ScopeName): boolean {
-  if (src === "personal") return true;
+  if (src === "project") return true;
   return src === dst;
 }
 
 export function scopeLabel(scope: ScopeName): string {
-  return scope === "shared" ? "shared" : scope === "personal" ? "personal" : "global";
+  return scope;
 }
 
 export interface Neighbor {
@@ -59,11 +61,6 @@ export class MemoryGraph {
   readonly project: ProjectInfo;
   readonly clock: Clock;
   readonly handles = new Map<ScopeName, ScopeHandle>();
-  /** Why the shared scope is not visible, when it is not. */
-  private unavailableReason: string | null = null;
-  get sharedHidden(): string | null {
-    return this.handles.get("shared")?.store.unloadedReason || this.unavailableReason;
-  }
   private centralityCache = new Map<ScopeName, { key: string; values: Map<string, number> }>();
   private unsubscribe: Array<() => void> = [];
 
@@ -121,32 +118,28 @@ export class MemoryGraph {
       );
     } catch (e) {
       this.opts.telemetry?.event("store.open_failed", { scope: name, error: errMsg(e) });
-      if (name === "shared") this.unavailableReason = `shared store failed to open: ${errMsg(e)}`;
     }
   }
 
   private openScopes(): void {
     const { layout, project } = this.opts;
-    this.openScope("global", layout.globalDir, "global");
+    if (!this.opts.projectOnly) this.openScope("global", layout.globalDir, "global");
     if (!project.projectKey) return;
     const key = project.projectKey;
-    this.openScope("personal", layout.projectDir(key), `p-${key}`, { projectId: key, storeJson: { repoRootHint: project.root } });
-    if (!project.sharedDir) return;
-    if (!this.opts.trusted) {
-      this.unavailableReason = "project is not trusted";
-      return;
+    this.openScope("project", layout.projectDir(key), `p-${key}`, { projectId: key, storeJson: { repoRootHint: project.root, trusted: this.opts.trusted } });
+    const store = this.handles.get("project")?.store;
+    if (!store || !project.root) return;
+    try {
+      localizeProject(layout, store, project.root, project.legacyDir, this.opts.trusted);
+      this.syncIndex("project");
+    } catch (e) {
+      store.problems.push({ problem: `Legacy migration deferred: ${errMsg(e)}` });
+      this.opts.telemetry?.event("migration.deferred", { root: project.root, error: errMsg(e) });
     }
-    this.openScope("shared", project.sharedDir, `s-${key}`, {
-      projectId: key,
-      git: project.git,
-      journalFile: join(layout.projectDir(key), "pending-shared.loro"),
-      // the shared directory appears in the repo only once there is something to share
-      lazyCreate: true,
-    });
   }
 
   // ───────────── scopes
-  /** Visible scopes in precedence order: personal, shared, global. */
+  /** Visible scopes in precedence order: project, global. */
   visible(): ScopeName[] {
     return SCOPE_PRECEDENCE.filter((s) => this.has(s));
   }
@@ -172,7 +165,7 @@ export class MemoryGraph {
   }
 
   private hidden(scope: ScopeName, node: MemoryNode): boolean {
-    return scope === "shared" && this.cfg.shared.ignoreActors.length > 0 && this.cfg.shared.ignoreActors.includes(node.provenance.actor);
+    return scope === "project" && this.cfg.project.ignoreActors.includes(node.provenance.actor);
   }
 
   // ───────────── nodes
@@ -193,13 +186,14 @@ export class MemoryGraph {
 
   getIn(scope: ScopeName, id: string): MemoryNode | null {
     if (!this.has(scope)) return null;
-    return this.sd(scope).getNode(id);
+    const node = this.sd(scope).getNode(id);
+    return node && !this.hidden(scope, node) ? node : null;
   }
 
   /** Memories whose ID collided with `id` and were re-keyed (§8.1.2). */
   aliasesOf(id: string): ScopedNode[] {
     const out: ScopedNode[] = [];
-    for (const scope of this.visible()) for (const node of this.sd(scope).allNodes()) if (node.aliasOf === id && node.status !== "purged") out.push({ scope, node });
+    for (const scope of this.visible()) for (const node of this.sd(scope).allNodes()) if (node.aliasOf === id && node.status !== "purged" && !this.hidden(scope, node)) out.push({ scope, node });
     return out;
   }
 
@@ -249,10 +243,11 @@ export class MemoryGraph {
     return map;
   }
 
-  /** Edges touching a node: those stored in its own scope, plus personal edges pointing into it. */
-  neighbors(ref: ScopedNode, opts: { activeOnly?: boolean; rels?: Relation[] } = {}): Neighbor[] {
+  /** Edges touching a node: those stored in its own scope, plus project edges pointing into it. */
+  neighbors(ref: ScopedNode, opts: { activeOnly?: boolean; rels?: Relation[]; scopes?: ScopeName[] } = {}): Neighbor[] {
     const out: Neighbor[] = [];
     for (const a of this.adjacencyMap().get(`${ref.scope}:${ref.node.id}`) ?? []) {
+      if (opts.scopes && !opts.scopes.includes(a.otherScope)) continue;
       if (opts.activeOnly && !a.edge.active) continue;
       if (opts.rels && !opts.rels.includes(a.edge.rel)) continue;
       const other = this.getIn(a.otherScope, a.otherId);
@@ -282,15 +277,15 @@ export class MemoryGraph {
   }
 
   /** The node that supersedes this one, if any (so default retrieval returns chain heads only, §6.5.5). */
-  supersededBy(ref: ScopedNode): ScopedNode | null {
-    for (const n of this.neighbors(ref, { rels: ["supersedes"] })) {
+  supersededBy(ref: ScopedNode, scopes?: ScopeName[]): ScopedNode | null {
+    for (const n of this.neighbors(ref, { rels: ["supersedes"], scopes })) {
       if (n.direction === "in" && n.other.node.status === "active") return n.other;
     }
     return null;
   }
 
-  isChainHead(ref: ScopedNode): boolean {
-    return this.supersededBy(ref) === null && !ref.node.validTo;
+  isChainHead(ref: ScopedNode, scopes?: ScopeName[]): boolean {
+    return this.supersededBy(ref, scopes) === null && !ref.node.validTo;
   }
 
   /** Whether the node heads a supersession chain (a forgetting guard, §6.5.4). */
@@ -298,10 +293,10 @@ export class MemoryGraph {
     return this.neighbors(ref, { rels: ["supersedes"] }).some((n) => n.direction === "out") && this.supersededBy(ref) === null;
   }
 
-  contradictions(ref: ScopedNode): ScopedNode[] {
+  contradictions(ref: ScopedNode, scopes?: ScopeName[]): ScopedNode[] {
     const seen = new Set<string>();
     const out: ScopedNode[] = [];
-    for (const n of this.neighbors(ref, { rels: ["contradicts"] })) {
+    for (const n of this.neighbors(ref, { rels: ["contradicts"], scopes })) {
       const key = `${n.other.scope}:${n.other.node.id}`;
       if (seen.has(key) || n.other.node.status !== "active") continue;
       seen.add(key);
@@ -412,7 +407,7 @@ export class MemoryGraph {
   }
 
   /**
-   * Flush every scope. `force` also flushes buffered shared counter deltas (`/realctx2 share`);
+   * Flush every scope.
    * `wait: false` defers a scope whose store lock another process holds (`ScopeStore.flush`).
    */
   flush(opts: { force?: boolean; scopes?: ScopeName[]; keepPurges?: boolean; wait?: boolean } = {}): Array<{ scope: ScopeName; kind: string; file: string | null; bytes: number }> {

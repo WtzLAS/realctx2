@@ -212,7 +212,7 @@ function edgeFromJson(id: string, j: unknown): MemoryEdge | null {
     w: typeof j.w === "number" ? Math.max(0, Math.min(1, j.w)) : 0.5,
     evidenceAt: str(j.evidenceAt, new Date(0).toISOString()),
     active: j.active !== false,
-    dstScope: j.dstScope === "global" || j.dstScope === "personal" || j.dstScope === "shared" ? j.dstScope : undefined,
+    dstScope: j.dstScope === "global" ? "global" : j.dstScope === "project" || j.dstScope === "personal" || j.dstScope === "shared" ? "project" : undefined,
   };
 }
 

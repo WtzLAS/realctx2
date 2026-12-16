@@ -10,20 +10,20 @@ realctx2 manages this session's context and long-term memory. Each command is al
 ```text
 realctx2 commands:
   /realctx2:status
-      Window, occupancy, open intents, consolidations, providers, spend, uncommitted shared files
+      Window, occupancy, open intents, consolidations, providers, spend, local stores
   /realctx2:settings [category]
       Open the interactive settings screen (endpoints, context, memory, index & storage, tools)
   /realctx2:stack
       The intent stack, with regions and their token sizes
   /realctx2:tree [<t: id>]
       The message tree under a consolidation, or the whole session's
-  /realctx2:search <query> [--history] [--project]
+  /realctx2:search <query> [--history] [--project] [--project-root <dir>]
       Search memories and turns, with scores, layers, scopes and urgency
-  /realctx2:inspect <id>
+  /realctx2:inspect <id> [--project-root <dir>]
       Details of any ID
   /realctx2:review [--low-value | --harm | --conflicts | --escalations | --stale-rules | --actor <id>] | review approve|dismiss <id>
       Review queue: browse pending items and their details; approve, dismiss, edit, pin or forget
-  /realctx2:remember <text> [--scope …] [--kind …] [--severity …] [--urgency …] [--path …] [--command …]
+  /realctx2:remember <text> [--scope global|project] [--project-root <dir>] [--merge-from <id,id,…>] [--kind …] [--severity …] [--urgency …] [--path …] [--command …]
       Add an explicit, pinned memory
   /realctx2:forget <id | query> [--purge] [--reason <text>]
       Retire a memory, or purge it with --purge. Acts at once.
@@ -33,8 +33,6 @@ realctx2 commands:
       Protect a memory from automatic forgetting
   /realctx2:unpin <target>
       Remove that protection
-  /realctx2:share [--commit]
-      Flush pending shared changes now, and optionally commit .pi/realctx2/ only
   /realctx2:maintain [scope]
       Run a maintenance pass now
   /realctx2:policy
@@ -59,8 +57,6 @@ realctx2 commands:
       Re-verify memories against the code now
   /realctx2:uninstall
       Restore the Claude Code settings realctx2 changed
-  /realctx2:git install-hooks | git lfs | git fix-gitignore
-      Install optional git hooks; move shared files to Git LFS; un-ignore .pi/realctx2/ in .gitignore
 ```
 
 If a command was named, its output follows:
