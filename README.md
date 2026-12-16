@@ -166,7 +166,7 @@ imported twice. Unknown files, links, conflicts, corrupt data and unresolved Git
 pointers defer cleanup. Run `/realctx2 doctor` in that project, resolve the issue and reopen it.
 Backups and Git history may still contain old text even after a local purge.
 
-### Using the intent stack as a to-do list
+### Opening intents in order
 
 The agent can open several intents in one call. List them in the order to work on them:
 
@@ -181,10 +181,13 @@ The agent can open several intents in one call. List them in the order to work o
 }
 ```
 
-The first item starts immediately. Each `{"action":"close"}` finishes the current item and starts
-the next. After the last item, the stack returns to the enclosing goal, if any. `stack` and `status`
-show the queue. Each item takes one slot in `janus.maxDepth` (default 6); if any item is invalid,
-duplicates another open purpose, or won't fit, nothing is opened.
+The first intent starts immediately. Each `{"action":"close"}` finishes the current intent and starts
+the next. After the last intent, the stack returns to the enclosing goal, if any. The pi status bar
+shows the current and next intents, e.g. `3 intents: Reproduce the login bug → Fix login`. Use
+`stack` or `status` to see the full queue.
+
+Each intent takes one slot in `janus.maxDepth` (default 6). If any intent is invalid, duplicates
+another open purpose, or won't fit, nothing is opened.
 
 ## Source layout
 

@@ -164,7 +164,7 @@ describe("agent tools (§8.1)", () => {
 - Intent stack (intent): I maintain my intent stack whenever possible—this organizes my work and lets realctx2
   consolidate finished sub-tasks instead of letting context grow unbounded. I call intent(action: "open", label,
   done, …) when starting a goal or sub-goal, "close" when it finishes or is dropped, "shift" to close and move to
-  the next purpose in one step, and "update" to refine conditions in place. For a to-do list, I use "open" with
+  the next purpose in one step, and "update" to refine conditions in place. To queue intents, I use "open" with
   intents: [{label, done}, …] in work order. The first item is active; each "close" starts the next.
 - [intent] messages are periodic reminders or drift checks about my intent stack. They are bookkeeping, not user
   requests; when a drift check says my focus moved, I update the stack with intent.
@@ -372,7 +372,7 @@ describe("agent tools (§8.1)", () => {
     await r.host.shutdown({ spawnWorker: false });
   });
 
-  it("exposes the to-do schema, displays the queue, and retrieves memory only on activation", async () => {
+  it("exposes the intents schema, displays the queue, and retrieves memory only on activation", async () => {
     const r = await rig();
     const tool = r.tools.intent!;
     expect(tool.parameters).toMatchObject({ properties: { intents: {

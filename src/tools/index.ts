@@ -102,7 +102,7 @@ function schemas(aux: boolean, maxDepth: number): Record<ToolKey, JSONSchema> {
           type: "string",
           enum: ["open", "close", "shift", "update"],
           description:
-            "open: start one purpose (label and done) or a to-do list (intents). close: pop finished or abandoned intents and advance to the next to-do. shift: atomically close and replace with a new purpose (label and done). update: refine the current purpose in place.",
+            "open: start one intent (label and done) or several in order (intents). close: pop finished or abandoned intents and advance to the next. shift: atomically close and replace with a new purpose (label and done). update: refine the current purpose in place.",
         },
         ...purpose,
         intents: {
@@ -110,7 +110,7 @@ function schemas(aux: boolean, maxDepth: number): Record<ToolKey, JSONSchema> {
           minItems: 1,
           maxItems: maxDepth,
           items: { type: "object", additionalProperties: false, required: ["label", "done"], properties: purpose },
-          description: "For open only, instead of top-level purpose fields. List distinct to-dos in work order. The first is active; close starts the next. Each item uses one stack slot.",
+          description: "For open only, instead of top-level purpose fields. List distinct intents in work order. The first is active; close starts the next. Each item uses one stack slot.",
         },
         outcome: {
           type: "string",
@@ -121,7 +121,7 @@ function schemas(aux: boolean, maxDepth: number): Record<ToolKey, JSONSchema> {
           type: "integer",
           minimum: 1,
           maximum: 20,
-          description: "Number of intents (including queued to-dos) to pop for close or shift (default: 1).",
+          description: "Number of intents (including queued ones) to pop for close or shift (default: 1).",
         },
         all: {
           type: "boolean",
@@ -195,11 +195,11 @@ export function buildTools(getEnv: () => ToolEnv | null, cfg: ToolEnv["cfg"], op
     intent: {
       label: "Manage intent stack",
       description:
-        "Maintain the nested intent stack (`open`, `close`, `shift`, `update`). Open one intent or an ordered to-do list. The active intent surfaces relevant memories and path rules; closing or shifting consolidates finished work to keep context clean.",
+        "Maintain the nested intent stack (`open`, `close`, `shift`, `update`). Open one intent or several intents in order. The active intent surfaces relevant memories and path rules; closing or shifting consolidates finished work to keep context clean.",
       snippet: "Open, close, shift, or update the active intent stack",
       guidelines: [
         `Maintain the intent stack with ${shown.intent} whenever possible: open at the start of a task or distinct sub-goal, close when finished or abandoned, shift to move directly to the next purpose, or update to refine conditions.`,
-        `For a to-do list, call ${shown.intent} once with action "open" and intents: [{label, done}, …] in work order. Close each item to start the next.`,
+        `To queue intents, call ${shown.intent} once with action "open" and intents: [{label, done}, …] in work order. Close each item to start the next.`,
         `Closing completed sub-intents lets realctx2 consolidate finished work automatically; keep labels purpose-oriented (≤12 words) with concrete, observable completion conditions.`,
       ],
       readOnly: false,

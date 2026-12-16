@@ -82,7 +82,7 @@ function callSummary(key: string, a: Record<string, unknown>): string {
     if (a.action) parts.push(clean(a.action, 16));
     if (a.label) parts.push(`"${clean(a.label, 80)}"`);
     const intents = arr(a.intents);
-    if (intents.length) parts.push(`${intents.length} to-do${intents.length === 1 ? "" : "s"}: ${compact(intents.map((i) => rec(i).label))}`);
+    if (intents.length) parts.push(`${intents.length} intent${intents.length === 1 ? "" : "s"}: ${compact(intents.map((i) => rec(i).label))}`);
     if (a.outcome) parts.push(clean(a.outcome, 16));
     if (a.all) parts.push("all");
     else if (typeof a.count === "number" && a.count > 1) parts.push(`×${a.count}`);

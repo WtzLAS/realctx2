@@ -130,7 +130,7 @@ describe("realctx2 as a pi extension (§4.1–4.4)", () => {
     expect(deliveries).toEqual(expect.arrayContaining([["path", `m:${fact}`], ["gate", `m:${rule}`]]));
     const delivered = b.find((e) => e.customType === "realctx2.delivery" && e.raw.data.delivery.channel === "path")!;
     expect(delivered.raw.data.delivery.entryId).toBe(read.id);
-    expect(r.ui.status.get("realctx2")).toMatch(/^ctx \d+% · 1 intent/);
+    expect(r.ui.status.get("realctx2")).toMatch(/^ctx \d+% · 1 intent: Add an email column/);
     // /realctx2 status works against the live session
     r.ui.notes.length = 0;
     await r.prompt("/realctx2 status");
@@ -146,20 +146,30 @@ describe("realctx2 as a pi extension (§4.1–4.4)", () => {
     expect(existsSync(JSON.parse(readFileSync(join(layout.projectDir(key), "sessions.json"), "utf8"))[0].file)).toBe(true);
   }, 60_000);
 
-  it("accepts a to-do list through pi and advances it with a single close", async () => {
+  it("previews the current and next intents in pi and advances the preview on close", async () => {
     const r = await piRig({ cwd: repo(), config: { janus: { driftCooldownRounds: 0 } } });
     r.decision.handler = janus([]);
-    const intents = [{ label: "Reproduce", done: "test fails" }, { label: "Fix login", done: "test passes" }];
+    const intents = [
+      { label: "Reproduce", done: "test fails" },
+      { label: "Fix login", done: "test passes" },
+      { label: "Verify the release\nis ready for production", done: "suite passes" },
+    ];
+    let afterOpen: string | undefined;
     r.main.push(
       { text: "planning", tools: [{ name: "intent", args: { action: "open", intents } }] },
-      { text: "test fails", tools: [{ name: "intent", args: { action: "close" } }] },
+      () => {
+        afterOpen = r.ui.status.get("realctx2");
+        return { text: "test fails", tools: [{ name: "intent", args: { action: "close" } }] };
+      },
       { text: "ready to fix" },
     );
     await r.prompt("fix login");
     const results = r.branch().filter((e) => e.role === "toolResult" && e.raw.message.toolName === "intent");
     expect(results[0]!.text).toContain('1. "Fix login"');
     expect(results[1]!.text).toContain('Next: "Fix login".');
-    expect(r.ui.status.get("realctx2")).toContain("1 intent");
+    expect(afterOpen).toContain("3 intents: Reproduce → Fix login");
+    expect(afterOpen).not.toContain("Verify the release");
+    expect(r.ui.status.get("realctx2")).toContain("2 intents: Fix login → Verify the release is ready…");
     expect(r.errors).toEqual([]);
     await r.shutdown();
   }, 60_000);
@@ -692,7 +702,7 @@ describe("pressure, compaction and name conflicts in pi", () => {
     const both = await statusText();
     expect(both).toContain("Fix auth flow");
     expect(both).toContain("Check token cache");
-    expect(r.ui.status.get("realctx2")).toContain("2 intents");
+    expect(r.ui.status.get("realctx2")).toContain("2 intents: Check token cache → Fix auth flow");
 
     // /tree back to before the second prompt: sub-intent must disappear, root intent stays open
     const nav1 = await r.session.navigateTree(secondUser.id, { summarize: false });
@@ -700,7 +710,8 @@ describe("pressure, compaction and name conflicts in pi", () => {
     const mid = await statusText();
     expect(mid).toContain("Fix auth flow");
     expect(mid).not.toContain("Check token cache");
-    expect(r.ui.status.get("realctx2")).toContain("1 intent");
+    expect(r.ui.status.get("realctx2")).toContain("1 intent: Fix auth flow");
+    expect(r.ui.status.get("realctx2")).not.toContain("→");
 
     // Continue working on the new branch: no stale state or errors
     r.decision.handler = janus([{}]);
@@ -712,6 +723,7 @@ describe("pressure, compaction and name conflicts in pi", () => {
     const navRoot = await r.session.navigateTree(firstUser.id, { summarize: false });
     expect(navRoot.cancelled).toBe(false);
     expect(await statusText()).toContain("Open intents: none");
+    expect(r.ui.status.get("realctx2")).not.toContain("intent");
     expect(r.errors).toEqual([]);
     await r.shutdown();
   }, 60_000);
@@ -926,13 +938,14 @@ describe("pressure, compaction and name conflicts in pi", () => {
       {} as any,
     ).render(120);
     expect(intentRes).toEqual(['✓ closed "Old" · succeeded', '→ opened "Write tests"', "  Done when: vitest green", "  +2 proactive memories"]);
-    const todos = [{ label: "Diagnose", done: "bug found" }, { label: "Fix\x1b[31m", done: "tests pass" }];
-    expect(intent.renderCall!({ action: "open", intents: todos } as any, theme, {} as any).render(120)[0]).toContain("open · 2 to-dos: Diagnose, Fix");
-    const todoRes = intent.renderResult!(
-      { content: [], details: { action: "open", opened: todos[0], queued: todos.slice(1) } } as any,
+    const intents = [{ label: "Diagnose", done: "bug found" }, { label: "Fix\x1b[31m", done: "tests pass" }];
+    expect(intent.renderCall!({ action: "open", intents } as any, theme, {} as any).render(120)[0]).toContain("open · 2 intents: Diagnose, Fix");
+    expect(intent.renderCall!({ action: "open", intents: intents.slice(0, 1) } as any, theme, {} as any).render(120)[0]).toContain("open · 1 intent: Diagnose");
+    const batchRes = intent.renderResult!(
+      { content: [], details: { action: "open", opened: intents[0], queued: intents.slice(1) } } as any,
       { expanded: false, isPartial: false }, theme, {} as any,
     ).render(120);
-    expect(todoRes).toEqual(['→ opened "Diagnose"', "  Done when: bug found", "  □ Fix"]);
+    expect(batchRes).toEqual(['→ opened "Diagnose"', "  Done when: bug found", "  □ Fix"]);
   });
 
   it("renders every guidance form tool-style: closures, kindles, back-to, late cards, reminders and path notes, sanitized", () => {

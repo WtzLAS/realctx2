@@ -1616,7 +1616,7 @@ export const SETTINGS_CATEGORIES: SettingCategory[] = [
               kind: "integer",
               path: "janus.maxDepth",
               label: "Max open intents",
-              description: "Maximum number of open intents on the stack, including queued to-dos.",
+              description: "Maximum number of open intents on the stack, including those still queued.",
               min: 1,
               max: 20,
               step: 1,

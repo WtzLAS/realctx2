@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { buildCommand } from "../commands/index.ts";
 import { BlobStore } from "../context/archive.ts";
 import { ContextEngine } from "../context/engine.ts";
+import { renderStackPreview } from "../context/render.ts";
 import { MemoryRuntime, type QueuedJob, type SessionEntry } from "../memory/runtime.ts";
 import type { Candidate } from "../memory/write.ts";
 import { EmulatedDecisionClient, type FetchLike, HttpDecisionClient, ResilientDecisionClient } from "../providers/decision.ts";
@@ -338,7 +339,7 @@ export class Host {
     try {
       const s = this.engine.status();
       const parts = [s.disabled ? "ctx off" : `ctx ${s.window > 0 ? Math.round((s.occupancy / s.window) * 100) : 0}%`];
-      if (s.stack.length) parts.push(`${s.stack.length} intent${s.stack.length > 1 ? "s" : ""}`);
+      if (s.stack.length) parts.push(`${s.stack.length} intent${s.stack.length > 1 ? "s" : ""}: ${renderStackPreview(s.stack)}`);
       const cards = this.engine.state.deliveries.filter((d) => d.kind === "card" && !this.engine.state.attributed.has(d.deliveryId)).length;
       if (cards) parts.push(`${cards} card${cards > 1 ? "s" : ""}`);
       if (this.problems.length) parts.push(`${this.problems.length} problem${this.problems.length > 1 ? "s" : ""}`);

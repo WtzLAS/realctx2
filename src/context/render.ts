@@ -1,6 +1,6 @@
 /** Deterministic rendering: transcript excerpts for model evidence, guidance and consolidated messages. */
 import type { EntryView, Intent, IntentOutcome, KnowledgeItem } from "../core/types.ts";
-import { clipTokens, estimateTokens, headTail } from "../util/text.ts";
+import { clipTokens, estimateTokens, headTail, sanitize } from "../util/text.ts";
 import type { Unit } from "./rounds.ts";
 import type { SessionState } from "./state.ts";
 
@@ -59,6 +59,16 @@ export function lastRounds(entries: EntryView[], units: Unit[], n: number): { fr
     if (rounds >= n) break;
   }
   return { from, to: entries.length };
+}
+
+/** Current intent → what a single close exposes (a queued sibling or the parent). */
+export function renderStackPreview(stack: readonly Intent[]): string {
+  const limit = stack.length === 1 ? 56 : 28;
+  return stack.slice(-2).reverse().map(({ label }) => {
+    const line = sanitize(label).replace(/\s+/g, " ").trim();
+    const chars = [...line];
+    return chars.length > limit ? `${chars.slice(0, limit - 1).join("")}…` : line;
+  }).join(" → ");
 }
 
 /** The intent stack as an indented hierarchy, with conditions and age in rounds. */
