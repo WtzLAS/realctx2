@@ -210,8 +210,9 @@ export class MemoryGraph {
     return out;
   }
 
+  /** Current truth: a superseded memory stays `active` as history (§6.5.5), but nothing delivers it. */
   active(scopes: ScopeName[] = this.visible()): ScopedNode[] {
-    return this.all(scopes, (n) => n.status === "active");
+    return this.all(scopes, (n) => n.status === "active" && !n.validTo);
   }
 
   /** A fresh 8-character ID, checked against every visible scope (§8.1.2). */
@@ -284,6 +285,17 @@ export class MemoryGraph {
     return null;
   }
 
+  /** The memory that holds in this one's place now: the end of its supersession chain, or itself. */
+  head(ref: ScopedNode): ScopedNode {
+    const seen = new Set<string>();
+    let cur = ref;
+    while (!seen.has(`${cur.scope}:${cur.node.id}`)) {
+      seen.add(`${cur.scope}:${cur.node.id}`);
+      cur = this.supersededBy(cur) ?? cur;
+    }
+    return cur;
+  }
+
   isChainHead(ref: ScopedNode, scopes?: ScopeName[]): boolean {
     return this.supersededBy(ref, scopes) === null && !ref.node.validTo;
   }
@@ -298,7 +310,7 @@ export class MemoryGraph {
     const out: ScopedNode[] = [];
     for (const n of this.neighbors(ref, { rels: ["contradicts"], scopes })) {
       const key = `${n.other.scope}:${n.other.node.id}`;
-      if (seen.has(key) || n.other.node.status !== "active") continue;
+      if (seen.has(key) || n.other.node.status !== "active" || n.other.node.validTo) continue;
       seen.add(key);
       out.push(n.other);
     }

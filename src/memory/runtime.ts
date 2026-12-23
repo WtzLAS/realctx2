@@ -12,16 +12,18 @@ import { errMsg } from "../util/errors.ts";
 import { appendJsonl, ensureDir, listFiles, readJson, removeDir, removeFile, tryLock, withLockSync, writeJson } from "../util/fs.ts";
 import { median } from "../util/text.ts";
 import { SessionAccounting } from "./accounting.ts";
+import { DecisionLog, type DecisionRecord } from "./decisions.ts";
 import { PathDelivery } from "./delivery.ts";
 import { Evolution, FEATURE_DIM, type PassReport, QueryCaches } from "./evolution.ts";
 import { MemoryGraph } from "./graph.ts";
 import { Instructions } from "./instructions.ts";
-import { Lifecycle } from "./lifecycle.ts";
+import { type ForgetOutcome, Lifecycle } from "./lifecycle.ts";
 import { PathTracker, type ReconcileReport } from "./paths.ts";
 import { ProjectDirectory } from "./projects.ts";
 import { EvolutionLog, Policy } from "./policy.ts";
+import { Resolver } from "./resolve.ts";
 import { Retriever, ThoroughSearch } from "./retrieve.ts";
-import { Reverifier, type ReverifyReport, ReviewQueue } from "./reverify.ts";
+import { Reverifier, type ReverifyReport } from "./reverify.ts";
 import type { MemoryServices } from "./services.ts";
 import { Similarity } from "./similarity.ts";
 import { MemoryWriter } from "./write.ts";
@@ -73,6 +75,8 @@ export interface IdleReport {
   embedded: number;
   calibrated: boolean;
   reverify: ReverifyReport | null;
+  /** Conflicts and flagged memories the aux model settled (§6.7.1). */
+  decided: DecisionRecord[];
   resliced: number;
   autoMemory: { files: number; items: number } | null;
   passes: PassReport[];
@@ -103,8 +107,9 @@ export class MemoryRuntime implements MemoryServices {
   readonly lifecycle: Lifecycle;
   readonly delivery: PathDelivery;
   readonly instructions: Instructions;
-  readonly review: ReviewQueue;
+  readonly decisionLog: DecisionLog;
   readonly reverifier: Reverifier;
+  readonly resolver: Resolver;
   readonly caches: QueryCaches;
   readonly evoLog: EvolutionLog;
   readonly policy: Policy | null;
@@ -155,8 +160,9 @@ export class MemoryRuntime implements MemoryServices {
     this.lifecycle = new Lifecycle(this);
     this.delivery = new PathDelivery(this);
     this.instructions = new Instructions(this, this.writer);
-    this.review = new ReviewQueue(o.layout.queueDir);
-    this.reverifier = new Reverifier(this, { writer: this.writer, lifecycle: this.lifecycle, review: this.review });
+    this.decisionLog = new DecisionLog(o.layout);
+    this.reverifier = new Reverifier(this, { writer: this.writer, lifecycle: this.lifecycle, log: this.decisionLog });
+    this.resolver = new Resolver(this, { lifecycle: this.lifecycle, log: this.decisionLog });
     this.caches = new QueryCaches(o.layout.globalDir, this.project.projectKey ? o.layout.projectDir(this.project.projectKey) : null);
     this.evoLog = new EvolutionLog(o.layout.evolutionDir);
     this.policy = !o.projectOnly && o.cfg.evolution.policy === "mlp" ? new Policy(o.layout.evolutionDir, FEATURE_DIM, o.random) : null;
@@ -323,7 +329,7 @@ export class MemoryRuntime implements MemoryServices {
 
   // ───────────── model-dependent maintenance, in small abortable steps (§6.6.8)
   async idle(opts: { signal?: AbortSignal; force?: boolean; scopes?: ScopeName[] } = {}): Promise<IdleReport> {
-    const report: IdleReport = { embedded: 0, calibrated: false, reverify: null, resliced: 0, autoMemory: null, passes: [] };
+    const report: IdleReport = { embedded: 0, calibrated: false, reverify: null, decided: [], resliced: 0, autoMemory: null, passes: [] };
     const aborted = () => opts.signal?.aborted === true;
     const step = async <T>(name: string, fn: () => Promise<T>): Promise<T | null> => {
       if (aborted()) {
@@ -340,6 +346,8 @@ export class MemoryRuntime implements MemoryServices {
     const warm = await step("warm", () => this.warm(opts.signal));
     if (warm) Object.assign(report, warm);
     report.reverify = await step("reverify", () => this.reverifier.run({ signal: opts.signal }));
+    // this project's and global memories only: another project's need its own repository to be judged
+    report.decided = (await step("resolve", () => this.resolver.run({ signal: opts.signal, scopes: opts.scopes, max: opts.force ? 20 : 5 }))) ?? [];
     report.resliced = (await step("reslice", () => this.instructions.resliceImports(opts.signal))) ?? 0;
     const maintainJobs: QueuedJob[] = [];
     for (const job of this.queued()) {
@@ -401,6 +409,20 @@ export class MemoryRuntime implements MemoryServices {
         lock.release();
       }
     }
+  }
+
+  /**
+   * Undo a retirement, a rewrite or a merge. What comes back is the user's word: it stands against the
+   * code and its signals as they are now, so the same grounds do not take it away again.
+   */
+  restore(id: string): ForgetOutcome {
+    const out = this.lifecycle.restore(id);
+    if (out.status !== "retired" || !out.ref) return out;
+    for (const r of [out.ref, ...(out.restored ?? [])]) {
+      this.reverifier.acknowledge(r);
+      this.resolver.accept(r);
+    }
+    return { ...out, ref: this.graph.get(out.ref.node.id, { includePurged: true }) ?? out.ref };
   }
 
   private maintenanceDue(scope: ScopeName): boolean {

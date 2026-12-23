@@ -1,6 +1,6 @@
 ---
 name: restore
-description: "realctx2: Restore a retired memory, or a purged one until the session-end flush"
+description: "realctx2: Restore a retired, rewritten or merged memory (what replaced it is retired), or a purged one until the session-end flush"
 argument-hint: "<id>"
 disable-model-invocation: true
 allowed-tools: "Bash(realctx2-hook command *)"

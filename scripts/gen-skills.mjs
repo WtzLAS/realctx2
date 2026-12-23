@@ -11,7 +11,7 @@ const skills = join(root, "realctx2-claude", "skills");
 rmSync(skills, { recursive: true, force: true });
 
 // Commands that only read: Claude may run them on its own when the user asks about memory or context.
-const READ_ONLY = new Set(["status", "stack", "tree", "search", "inspect", "policy", "doctor", "rules", "paths"]);
+const READ_ONLY = new Set(["status", "stack", "tree", "search", "inspect", "decisions", "policy", "doctor", "rules", "paths"]);
 
 function skill(name, description, hint, body, modelInvocable) {
   const dir = join(skills, name);
@@ -61,7 +61,7 @@ function writeAgySkill(skillsDir, hookRelPath) {
       "---",
       "name: realctx2",
       "description: >-",
-      "  Run realctx2 long-term memory management commands (status, doctor, search, inspect, review,",
+      "  Run realctx2 long-term memory management commands (status, doctor, search, inspect, decisions,",
       "  remember, forget, ingest, maintain, rules, paths, export, compact, reverify, calibrate,",
       "  policy, pin, unpin, urgency, restore). Use when the user invokes /realctx2 or asks to",
       "  inspect, diagnose, ingest, maintain, or manage realctx2 memory stores.",

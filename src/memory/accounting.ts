@@ -24,7 +24,7 @@ export interface EscalationEvent {
   id: string;
   from: string;
   to?: string;
-  action: "escalate" | "flag-rewrite" | "list-for-review";
+  action: "escalate" | "flag-rewrite" | "flag-violated";
 }
 
 export class SessionAccounting {
@@ -91,7 +91,7 @@ export class SessionAccounting {
 
   /**
    * Write the batch into the documents. Also applies the use signals that follow from the new
-   * totals: review flags (§6.7) and urgency escalation (§6.10.4).
+   * totals: flags for the aux model to settle (§6.7.1) and urgency escalation (§6.10.4).
    */
   flush(graph: MemoryGraph, cfg: Config): { nodes: number; escalations: EscalationEvent[] } {
     const touched = new Set<ScopeName>();
@@ -108,7 +108,7 @@ export class SessionAccounting {
       touched.add(p.scope);
       const node = sd.getNode(p.id);
       if (!node) continue;
-      // review flags from the new totals
+      // flags from the new totals
       const flags = new Set(node.flags ?? []);
       const before = flags.size;
       const sig = useSignals(node);
@@ -125,9 +125,9 @@ export class SessionAccounting {
         } else if (esc.action === "flag-rewrite") {
           flags.add("rewrite-candidate");
           escalated.push({ scope: p.scope, id: p.id, from: node.urgency, action: "flag-rewrite" });
-        } else if (esc.action === "list-for-review") {
+        } else if (esc.action === "flag-violated") {
           flags.add("violated");
-          escalated.push({ scope: p.scope, id: p.id, from: node.urgency, action: "list-for-review" });
+          escalated.push({ scope: p.scope, id: p.id, from: node.urgency, action: "flag-violated" });
         }
       }
       if (flags.size !== before) sd.patchNode(p.id, { flags: [...flags] });

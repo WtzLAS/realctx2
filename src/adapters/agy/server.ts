@@ -302,7 +302,7 @@ export class AgyServer {
       name: "command",
       title: "realctx2 command",
       description:
-        "Run a /realctx2 memory management command (status, doctor, search, inspect, review, remember, forget, ingest, maintain, rules, paths, export, compact, reverify, calibrate, policy, pin, unpin, urgency, restore). Use when the user invokes /realctx2 or asks to inspect or manage realctx2 memory.",
+        "Run a /realctx2 memory management command (status, doctor, search, inspect, decisions, remember, forget, ingest, maintain, rules, paths, export, compact, reverify, calibrate, policy, pin, unpin, urgency, restore). Use when the user invokes /realctx2 or asks to inspect or manage realctx2 memory.",
       inputSchema: {
         type: "object",
         properties: {

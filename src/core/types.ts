@@ -246,8 +246,6 @@ export interface CommandIO {
   confirm(title: string, message: string): Promise<boolean>;
   edit?(title: string, prefill: string): Promise<string | undefined>;
   openSettings?(category?: string): Promise<void>;
-  /** Interactive review screen (pi's TUI); without it `/realctx2 review` prints a list. */
-  review?(model: import("../commands/review.ts").ReviewModel): Promise<void>;
   hasUI: boolean;
   /** Aborted when the session ends while a long command (ingest, maintain, …) still runs: it stops without applying more. */
   signal?: AbortSignal;
@@ -530,12 +528,12 @@ export interface MemoryNode {
   counters: UseCounters;
   provenance: { actor: string; sessionId?: string; turnId?: string; entryIds?: string[] };
   contentHash: string;
-  /** Review flags (§6.7, §6.8.4, §6.10.4): rewrite-candidate, harm, low-value, stale-rule, conflict… */
+  /** Flags the aux model settles, and other marks (§6.7.1, §6.8.4, §6.10.4): rewrite-candidate, harm, low-value, stale-rule, conflict… */
   flags?: string[];
   /** Urgency baseline per level after a user override lowered urgency (§6.10.4). */
   violationsBaseline?: Partial<Record<Urgency, number>>;
   /**
-   * Counters when the user last approved or dismissed this memory's review flags: the review
+   * Counters when this memory was last kept by a decision, rewritten or restored (§6.7.1): the flag
    * signals (low value, rewrite candidate, harm) count only from here on (§6.7).
    */
   reviewBaseline?: { at: string; counters: Partial<UseCounters> };

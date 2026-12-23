@@ -159,7 +159,7 @@ export const AUX_ROLES: Array<{ role: AuxRole; label: string; description: strin
   { role: "evo.operator", label: "evo.operator", description: "Executes EvoDisco memory graph evolution operators (Abstract, Refine, Bridge). Runs with read-only tools.", transcriptOnly: false },
   { role: "ingest.slicer", label: "ingest.slicer", description: "Slices AGENTS.md, CLAUDE.md, and rule files into path-anchored memories during /realctx2 ingest. Runs with read-only tools.", transcriptOnly: false },
   { role: "reverify", label: "reverify", description: "Re-verifies stale path-anchored memories against changed repository files. Runs with read-only tools.", transcriptOnly: false },
-  { role: "review.resolve", label: "review.resolve", description: "Proposes how to settle a review item on the /realctx2 review screen: a conflict between two memories (retire, rewrite or merge them) or a flagged memory (keep, retire, or rewrite its text or paths); applied only after the user confirms. Runs with read-only tools.", transcriptOnly: false },
+  { role: "review.resolve", label: "review.resolve", description: "Settles conflicts between memories (retire, rewrite, merge or keep both) and flagged memories (keep, retire, or rewrite the text or paths) during idle time. Decisions apply at once; /realctx2 decisions lists them and /realctx2 restore undoes them. Runs with read-only tools.", transcriptOnly: false },
   { role: "decision.emulate", label: "decision.emulate", description: "Emulates decision-model probability answers when no decision endpoint is available. Runs single-turn without tools.", transcriptOnly: true },
 ];
 
@@ -2131,17 +2131,6 @@ export const SETTINGS_CATEGORIES: SettingCategory[] = [
               description: "When enabled, re-verification tokens are deducted from budgets.dailyAuxTokens instead of tracked separately.",
             },
             {
-              kind: "enum",
-              path: "reverify.rules",
-              label: "Rule update policy",
-              description: "Controls whether re-verification may automatically edit stale rule memories or send them to /realctx2 review.",
-              options: [
-                { value: "auto-mechanical", label: "auto-mechanical", description: "Auto-apply mechanical renames/paths; send semantic rule changes to review" },
-                { value: "auto", label: "auto", description: "Automatically apply all re-verified rule updates" },
-                { value: "review", label: "review", description: "Always route rule changes to the review queue" },
-              ],
-            },
-            {
               kind: "integer",
               path: "reverify.settleMinutes",
               label: "Edit settle delay",
@@ -2464,7 +2453,7 @@ export const SETTINGS_CATEGORIES: SettingCategory[] = [
               kind: "string-list",
               path: "project.ignoreActors",
               label: "Ignored project actors",
-              description: "Actor IDs whose project memories are ignored during retrieval and review.",
+              description: "Actor IDs whose project memories are ignored during retrieval.",
               itemPlaceholder: "actor-id",
             },
           ],

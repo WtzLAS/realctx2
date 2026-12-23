@@ -5,7 +5,9 @@ import type { AuxTask, CommandIO } from "../src/core/types.ts";
 import { PathDelivery } from "../src/memory/delivery.ts";
 import { GENERATED_MARK, Instructions, parseInstructionFile } from "../src/memory/instructions.ts";
 import { Lifecycle } from "../src/memory/lifecycle.ts";
-import { mechanicalChange, Reverifier, ReviewQueue } from "../src/memory/reverify.ts";
+import { DecisionLog } from "../src/memory/decisions.ts";
+import { Resolver } from "../src/memory/resolve.ts";
+import { Reverifier } from "../src/memory/reverify.ts";
 import { MemoryWriter } from "../src/memory/write.ts";
 import { world, type World } from "./helpers/fakes.ts";
 import { cleanupTmp, commitAll, git, initRepo, listTree, tmp, write } from "./helpers/fixtures.ts";
@@ -347,6 +349,23 @@ describe("/realctx2 ingest (§6.9.2)", () => {
     w.close();
   });
 
+  it("a re-ingest replaces a rule in the form the aux model rewrote it to", async () => {
+    const { repo, w, ins } = ingestWorld({ "AGENTS.md": ROOT_AGENTS });
+    await ins.ingest({ io: io() });
+    commitAll(repo, "ingested");
+    const rule = w.graph.active(["project"]).find((r) => r.node.text === "You should prefer small migrations.")!;
+    w.graph.sd("project").patchNode(rule.node.id, { flags: ["rewrite-candidate"] });
+    w.graph.commit("project");
+    w.aux.on("review.resolve", () => ({ decision: "rewrite", reason: "Too vague.", text: "Keep each migration to one table." }));
+    const [done] = await new Resolver(w, { lifecycle: new Lifecycle(w), log: new DecisionLog(w.layout) }).run();
+    expect(w.graph.get(done!.result!)!.node).toMatchObject({ origin: "instructions", pinned: true, source: { file: "AGENTS.md" } });
+    // the user takes the line out of the file: the rewritten rule goes with it
+    write(repo, "AGENTS.md", ROOT_AGENTS.replace("- You should prefer small migrations.\n", ""));
+    const res = await ins.ingest({ io: io(), paths: ["AGENTS.md"] });
+    expect(res.retired).toContain(done!.result);
+    expect(w.graph.active(["project"]).map((r) => r.node.text).filter((t) => /migration to one table|small migrations/.test(t))).toEqual([]);
+    w.close();
+  });
   it("merges duplicated learned memories into the item and flags contradicting ones", async () => {
     const { w, ins } = ingestWorld({ "AGENTS.md": "- Always use pnpm; never use npm.\n- Tests must run with --runInBand.\n" }, { embeddings: "dense" });
     const writer = new MemoryWriter(w);
@@ -442,7 +461,8 @@ describe("re-verification (§6.8.6)", () => {
     const w = world({ cwd: repo, cfg: { reverify: { settleMinutes: 0 } }, ...over });
     const writer = new MemoryWriter(w);
     const lifecycle = new Lifecycle(w);
-    const rv = new Reverifier(w, { writer, lifecycle, review: new ReviewQueue(w.layout.queueDir) });
+    const log = new DecisionLog(w.layout);
+    const rv = new Reverifier(w, { writer, lifecycle, log });
     const add = async (text: string, extra: Record<string, unknown> = {}) => {
       const [r] = await writer.write([{ text, origin: "harvest", scope: "project", urgency: "hint", paths: ["src/auth/tokenCache.ts"], skipConflicts: true, skipDedup: true, sourceTexts: [CODE], ...extra }]);
       return r!.id!;
@@ -453,7 +473,7 @@ describe("re-verification (§6.8.6)", () => {
       w.graph.commit("project");
       w.graph.commit("project");
     };
-    return { repo, w, rv, add, edit };
+    return { repo, w, rv, lifecycle, log, add, edit };
   }
 
   it("ends most checks without a model: quotes and symbols are still there", async () => {
@@ -520,11 +540,7 @@ describe("re-verification (§6.8.6)", () => {
     t.w.close();
   });
 
-  it("applies rule changes automatically only when they are mechanical; the rest go to review", async () => {
-    expect(mechanicalChange("Run `pnpm db:generate` after editing prisma/schema.prisma.", "Run `pnpm db:codegen` after editing db/schema.prisma.")).toBe(true);
-    expect(mechanicalChange("Call TokenCache.refresh before each request.", "Call TokenStore.renew before each request.")).toBe(true);
-    expect(mechanicalChange("Never edit generated files.", "Generated files may be edited after review.")).toBe(false);
-    expect(mechanicalChange("Run the linter.", "Run the linter.")).toBe(false);
+  it("applies rule changes like any other, delivers only the replacement, and leaves a restored rule alone", async () => {
     const t = await setup();
     const mech = await t.add("Callers must use TokenCache.refresh, never fetchToken directly.", { kind: "rule", severity: "must" });
     const deep = await t.add("The pending field must never be reset outside refresh.", { kind: "rule", severity: "must" });
@@ -540,12 +556,19 @@ describe("re-verification (§6.8.6)", () => {
     }));
     t.w.decision.on("evo.check", () => ({ valid: 0.9 }));
     const report = await t.rv.run();
-    expect(report.changed.map((c) => c.id)).toEqual([mech]);
-    expect(report.review.sort()).toEqual([deep, gone].sort());
-    expect(t.w.graph.get(deep)!.node.flags).toContain("review");
-    expect(t.w.graph.get(gone)!.node.status).toBe("active"); // rules are never retired without review
-    expect(t.rv.review.list().map((r) => [r.id, r.kind]).sort()).toEqual([[deep, "rule-change"], [gone, "rule-obsolete"]].sort());
-    expect(t.rv.review.list().find((r) => r.id === deep)!.suggestion!.text).toContain("resets the pending field itself");
+    expect(report.changed.map((c) => c.id).sort()).toEqual([mech, deep].sort());
+    expect(report.obsolete).toEqual([gone]);
+    // the old wording is history: only the replacements are in force
+    const inForce = () => new PathDelivery(t.w).rulesAt("src/auth/tokenCache.ts").map((r) => r.ref.node.id).sort();
+    expect(inForce()).toEqual(report.changed.map((c) => c.replacement).sort());
+    expect(t.log.list().map((d) => [d.about[0], d.decision, d.cause]).sort()).toEqual([[mech, "rewrite", "src/auth/tokenCache.ts changed"], [deep, "rewrite", "src/auth/tokenCache.ts changed"], [gone, "retire", "src/auth/tokenCache.ts changed"]].sort());
+    expect(t.log.list().find((d) => d.about[0] === gone)!.reason).toBe('Obsolete per src/auth/tokenCache.ts: "async refresh() {"');
+    // restored: it stands against the code as it is now, and is checked again only when the file changes
+    for (const id of [gone, deep]) t.rv.acknowledge(t.lifecycle.restore(id).ref!);
+    const calls = t.w.aux.calls.length;
+    expect((await t.rv.run()).auxSessions).toBe(0);
+    expect(t.w.aux.calls).toHaveLength(calls);
+    expect(inForce()).toEqual([gone, deep, report.changed.find((c) => c.id === mech)!.replacement].sort());
     t.w.close();
   });
 

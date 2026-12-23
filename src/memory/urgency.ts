@@ -73,7 +73,7 @@ export function violationsAtLevel(node: MemoryNode): number {
 }
 
 export interface EscalationDecision {
-  action: "none" | "escalate" | "flag-rewrite" | "list-for-review";
+  action: "none" | "escalate" | "flag-rewrite" | "flag-violated";
   to?: Urgency;
 }
 
@@ -86,7 +86,7 @@ export function escalation(node: MemoryNode, cfg: Config, extraViolations = 0): 
   if (node.kind !== "rule" && node.kind !== "procedure") return { action: "none" };
   const count = violationsAtLevel(node) + extraViolations;
   if (count < cfg.urgency.escalateAfter) return { action: "none" };
-  if (node.urgencyBy === "user") return { action: "list-for-review" };
+  if (node.urgencyBy === "user") return { action: "flag-violated" };
   const idx = URGENCY_ORDER.indexOf(node.urgency);
   if (node.urgency === "immediate") return { action: "flag-rewrite" };
   const next = URGENCY_ORDER[idx + 1]!;

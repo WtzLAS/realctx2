@@ -383,7 +383,7 @@ describe("accounting and escalation (§6.7, §6.10.4)", () => {
     expect(w.graph.get("rule0001")!.node.flags).toContain("rewrite-candidate");
     expect(violate("rule0002", "hint", 2)[0]).toMatchObject({ action: "flag-rewrite" });
     expect(w.graph.get("rule0002")!.node.urgency).toBe("hint");
-    expect(violate("rule0003", "caption", 3)[0]).toMatchObject({ action: "list-for-review" });
+    expect(violate("rule0003", "caption", 3)[0]).toMatchObject({ action: "flag-violated" });
     expect(w.graph.get("rule0003")!.node).toMatchObject({ urgency: "caption", urgencyBy: "user" });
     expect(violate("fact0001", "caption", 5)).toEqual([]);
     // a user override that lowers urgency to a visited level starts from a baseline, not from the old count

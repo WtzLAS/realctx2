@@ -805,7 +805,7 @@ export class Instructions {
       batch.forEach((p, j) => {
         const probs = choiceProbs(answers, `rel.${j}`);
         if (!probs || (probs.contradictory ?? 0) < Math.max(probs.compatible ?? 0, probs.unrelated ?? 0)) return;
-        // a learned memory that contradicts an item is flagged; the instruction wins until the user reviews it
+        // a learned memory that contradicts an item is flagged; the instruction wins until the conflict is settled (§6.7.1)
         g.link(p.item, "contradicts", p.other, { w: 0.6 });
         g.link(p.other, "contradicts", p.item, { w: 0.6 });
         if (g.writable(p.other.scope)) g.sd(p.other.scope).patchNode(p.other.node.id, { flags: [...new Set([...(p.other.node.flags ?? []), "conflicts-instruction"])] });
@@ -860,6 +860,17 @@ export class Instructions {
         if (w.scope === file.scope) bySection.set(item.section ?? "(top)", [...(bySection.get(item.section ?? "(top)") ?? []), w.id]);
       });
       if (file.type === "auto-memory") continue;
+      // an item the aux model rewrote since (§6.7.1, §6.8.6) lives on in the memory that replaced it: that one follows the file
+      const retire = (id: string, why: string, kept: readonly string[] = []) => {
+        const item = g.getIn(file.scope, id);
+        if (!item) return;
+        const head = g.head({ scope: file.scope, node: item }).node;
+        const n = head.origin === "instructions" && head.source?.file === file.display ? head : item;
+        if (n.status !== "active" || kept.includes(n.id)) return;
+        sd.patchNode(n.id, { status: "archived", statusReason: `retired: ${why}`, statusAt: nowIso });
+        g.setEdgesActive({ scope: file.scope, node: sd.getNode(n.id)! }, false);
+        result.retired.push(n.id);
+      };
       // sources: the file's hash and its section → items mapping, so a re-ingest can be matched
       const sections: Record<string, SourceSection> = {};
       for (const [key, sec] of p.sections) {
@@ -867,25 +878,12 @@ export class Instructions {
         else {
           sections[key] = { hash: sec.hash, itemIds: bySection.get(key) ?? [] };
           // items of a section that changed or vanished are retired: memory follows the file
-          for (const old of prior?.sections[key]?.itemIds ?? []) {
-            const n = sd.getNode(old);
-            if (n && n.status === "active" && !sections[key]!.itemIds.includes(old)) {
-              sd.patchNode(old, { status: "archived", statusReason: `retired: replaced on re-ingest of ${file.display}`, statusAt: nowIso });
-              g.setEdgesActive({ scope: file.scope, node: sd.getNode(old)! }, false);
-              result.retired.push(old);
-            }
-          }
+          for (const old of prior?.sections[key]?.itemIds ?? []) retire(old, `replaced on re-ingest of ${file.display}`, sections[key]!.itemIds);
         }
       }
       for (const [key, sec] of Object.entries(prior?.sections ?? {})) {
         if (sections[key]) continue;
-        for (const old of sec.itemIds) {
-          const n = sd.getNode(old);
-          if (n && n.status === "active") {
-            sd.patchNode(old, { status: "archived", statusReason: `retired: removed from ${file.display}`, statusAt: nowIso });
-            result.retired.push(old);
-          }
-        }
+        for (const old of sec.itemIds) retire(old, `removed from ${file.display}`);
       }
       sd.setSource(file.display, { sha: p.sha, mode: file.type === "import" ? (p.pointer ? "pointer" : "import") : "ingested", ingestedAt: nowIso, importedBy: file.importedBy }, sections);
       g.commit(file.scope, "ingest");

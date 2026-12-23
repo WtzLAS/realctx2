@@ -8,9 +8,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MemoryNode, ScopedNode, ScopeName } from "../core/types.ts";
 import { binaryP } from "../providers/decision.ts";
-import { appendJsonl, readJsonl, writeFileAtomic } from "../util/fs.ts";
 import { runSync } from "../util/git.ts";
-import { clipTokens, normalizeForMatch, sanitize, verifyQuote } from "../util/text.ts";
+import { clipTokens, sanitize, verifyQuote } from "../util/text.ts";
+import type { DecisionLog } from "./decisions.ts";
 import type { Lifecycle } from "./lifecycle.ts";
 import { declaresSymbol } from "./paths.ts";
 import { type MemoryServices, TIMEOUTS } from "./services.ts";
@@ -19,15 +19,6 @@ import type { MemoryWriter } from "./write.ts";
 
 export type Verdict = "holds" | "changed" | "obsolete" | "unclear";
 
-export interface ReviewItem {
-  at: string;
-  scope: ScopeName;
-  id: string;
-  kind: "rule-change" | "rule-obsolete" | "conflict" | "proposal";
-  suggestion?: { title?: string; text: string };
-  evidence?: Array<{ path: string; lines?: string; quote: string }>;
-  note?: string;
-}
 
 export interface ReverifyReport {
   files: number;
@@ -36,7 +27,6 @@ export interface ReverifyReport {
   changed: Array<{ id: string; replacement: string }>;
   obsolete: string[];
   unclear: string[];
-  review: string[];
   waiting: string[];
   auxSessions: number;
 }
@@ -76,20 +66,6 @@ function symbolsOf(node: MemoryNode): string[] {
   return node.signature.filter((s) => /^[A-Za-z_$][\w$]*(?:[.#:]{1,2}[A-Za-z_$][\w$]*)*(?:\(\))?$/.test(s) && /[A-Z_.]/.test(s.slice(1)) && !s.includes("/")).map((s) => s.replace(/\(\)$/, ""));
 }
 
-/** True when two texts differ only in path-, command- or identifier-like tokens (a mechanical change). */
-export function mechanicalChange(before: string, after: string): boolean {
-  const mask = (t: string) =>
-    normalizeForMatch(
-      t
-        .replace(/`[^`\n]+`/g, " ⟨x⟩ ")
-        .replace(/(?:\.{0,2}\/)?(?:[\w.@+-]+\/)+[\w.@+-]+/g, " ⟨x⟩ ")
-        .replace(/\b[\w-]+\.[A-Za-z0-9]{1,6}\b/g, " ⟨x⟩ ")
-        .replace(/\b[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b|\b[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*\b|\b[a-z0-9]+_[a-z0-9_]+\b/g, " ⟨x⟩ "),
-    );
-  const a = mask(before);
-  const b = mask(after);
-  return a === b && a.includes("⟨x⟩") && normalizeForMatch(before) !== normalizeForMatch(after);
-}
 
 /** Unified diff of two texts through `git diff --no-index` (the new content need not be in git). */
 function diffText(before: string, after: string, label: string): string {
@@ -109,38 +85,21 @@ function diffText(before: string, after: string, label: string): string {
   }
 }
 
-export class ReviewQueue {
-  private readonly file: string | null;
-  constructor(queueDir: string | null) {
-    this.file = queueDir ? join(queueDir, "review.jsonl") : null;
-  }
-  add(item: ReviewItem): void {
-    if (this.file) appendJsonl(this.file, item);
-  }
-  list(): ReviewItem[] {
-    return this.file ? readJsonl<ReviewItem>(this.file) : [];
-  }
-  remove(id: string): void {
-    if (!this.file) return;
-    const rest = this.list().filter((r) => r.id !== id);
-    writeFileAtomic(this.file, rest.map((r) => JSON.stringify(r)).join("\n") + (rest.length ? "\n" : ""));
-  }
-}
 
 export class Reverifier {
   private readonly s: MemoryServices;
   private readonly writer: MemoryWriter;
   private readonly lifecycle: Lifecycle;
-  readonly review: ReviewQueue;
+  private readonly log: DecisionLog;
   /** blob per memory for which a model check already ended `unclear`: retried only after the file changes again. */
   private tried = new Map<string, string>();
   private doneToday = { day: "", n: 0 };
 
-  constructor(s: MemoryServices, deps: { writer: MemoryWriter; lifecycle: Lifecycle; review: ReviewQueue }) {
+  constructor(s: MemoryServices, deps: { writer: MemoryWriter; lifecycle: Lifecycle; log: DecisionLog }) {
     this.s = s;
     this.writer = deps.writer;
     this.lifecycle = deps.lifecycle;
-    this.review = deps.review;
+    this.log = deps.log;
   }
 
   private readFor(path: string): { content: string | null; blob: string | null; wait: boolean } {
@@ -264,7 +223,7 @@ export class Reverifier {
 
   /** Run the checks that are due. Aborts cleanly on `signal`; an aborted file is retried later. */
   async run(opts: { signal?: AbortSignal; sessionEnding?: boolean; maxFiles?: number; modelFreeOnly?: boolean } = {}): Promise<ReverifyReport> {
-    const report: ReverifyReport = { files: 0, holdsModelFree: [], holds: [], changed: [], obsolete: [], unclear: [], review: [], waiting: [], auxSessions: 0 };
+    const report: ReverifyReport = { files: 0, holdsModelFree: [], holds: [], changed: [], obsolete: [], unclear: [], waiting: [], auxSessions: 0 };
     if (!this.s.cfg.reverify.enabled) return report;
     const g = this.s.graph;
     const { groups, waiting } = this.pending({ sessionEnding: opts.sessionEnding });
@@ -294,7 +253,7 @@ export class Reverifier {
       report.auxSessions++;
       const res = await this.s.aux.run<{ verdicts: Array<{ id: string; verdict: Verdict; evidence?: Array<{ path: string; lines?: string; quote: string }>; replacement?: { title?: string; text: string } }> }>({
         role: "reverify",
-        instructions: `Check whether each memory still holds for the code as it is now. The file ${grp.path || "(a path named in the memory moved or was deleted)"} changed since the memories were written. Use your tools to read the code. For each memory return a verdict: "holds" (still true), "changed" (true in a different form: give a replacement that states the current truth), "obsolete" (no longer true and nothing replaces it), or "unclear". Quote the lines you rely on as evidence, with their path.`,
+        instructions: `Check whether each memory still holds for the code as it is now. The file ${grp.path || "(a path named in the memory moved or was deleted)"} changed since the memories were written. Use your tools to read the code. For each memory return a verdict: "holds" (still true), "changed" (true in a different form: give a replacement that states the current truth), "obsolete" (no longer true and nothing replaces it), or "unclear". A rule says what should be done: code that breaks it does not make it obsolete, only the disappearance of what it governs does. Your verdicts are applied without a person checking them. Quote the lines you rely on as evidence, with their path.`,
         data: [
           ...rest.map((n) => ({ label: `MEMORY ${n.id}`, text: `${n.kind}${n.severity ? ` (${n.severity})` : ""} · as of ${(n.validFrom ?? n.createdAt).slice(0, 10)}\n${n.text}\n${n.evidence.map((e) => `evidence: "${e.quote}" — ${e.source.ref}`).join("\n")}` })),
           ...(diff ? [{ label: `DIFF of ${grp.path} since the verified version`, text: diff }] : []),
@@ -327,28 +286,19 @@ export class Reverifier {
           report.holds.push(node.id);
           continue;
         }
-        const isRule = node.kind === "rule";
-        const mode = this.s.cfg.reverify.rules;
+        const why = `${backed[0]!.path}: "${backed[0]!.quote.replace(/\s+/g, " ").slice(0, 120)}"`;
+        const cause = grp.path ? `${grp.path} changed` : "a path it names is gone";
         if (v.verdict === "obsolete") {
-          if (isRule && mode !== "auto") {
-            this.queueReview(ref, { kind: "rule-obsolete", evidence: backed });
-            report.review.push(node.id);
-          } else {
-            // reversible: retired, with the evidence as the reason
-            this.lifecycle.forget(ref, `obsolete per ${backed[0]!.path}: "${backed[0]!.quote.slice(0, 120)}"`);
-            report.obsolete.push(node.id);
-          }
+          // reversible: retired, with the evidence as the reason
+          this.lifecycle.forget(ref, `obsolete per ${why}`);
+          report.obsolete.push(node.id);
+          this.log.append({ at: this.s.clock().toISOString(), decision: "retire", cause, about: [node.id], gone: [node.id], reason: `Obsolete per ${why}` });
           continue;
         }
         const replacement = v.replacement?.text ? { title: v.replacement.title, text: sanitize(v.replacement.text.trim()) } : null;
         if (!replacement) {
           this.tried.set(`${grp.scope}:${node.id}`, grp.blob ?? "");
           report.unclear.push(node.id);
-          continue;
-        }
-        if (isRule && (mode === "review" || (mode === "auto-mechanical" && !mechanicalChange(node.text, replacement.text)))) {
-          this.queueReview(ref, { kind: "rule-change", suggestion: replacement, evidence: backed });
-          report.review.push(node.id);
           continue;
         }
         // replacements go through the semantic check before they commit
@@ -358,8 +308,10 @@ export class Reverifier {
           continue;
         }
         const newId = await this.replace(ref, replacement, backed, grp, opts.signal);
-        if (newId) report.changed.push({ id: node.id, replacement: newId });
-        else report.unclear.push(node.id);
+        if (newId) {
+          report.changed.push({ id: node.id, replacement: newId });
+          this.log.append({ at: this.s.clock().toISOString(), decision: "rewrite", cause, about: [node.id], gone: [node.id], result: newId, reason: `The code reads differently now, per ${why}` });
+        } else report.unclear.push(node.id);
       }
     }
     for (const scope of touched) {
@@ -371,9 +323,9 @@ export class Reverifier {
   }
 
   /**
-   * The user settled a review of this memory against the code as it is now (approved a change, or
-   * kept the text): its file anchors take the current blobs, so the same verdict is not queued again
-   * until the file changes. Anchors whose file is still changing are left.
+   * The user restored this memory, so it stands against the code as it is now: its file anchors take
+   * the current blobs, and it is checked again only after the file changes. Anchors whose file is
+   * still changing are left.
    */
   acknowledge(ref: ScopedNode): void {
     const g = this.s.graph;
@@ -392,11 +344,6 @@ export class Reverifier {
     this.tried.delete(`${ref.scope}:${node.id}`);
   }
 
-  private queueReview(ref: ScopedNode, item: Pick<ReviewItem, "kind" | "suggestion" | "evidence">): void {
-    this.review.add({ at: this.s.clock().toISOString(), scope: ref.scope, id: ref.node.id, ...item });
-    const sd = this.s.graph.sd(ref.scope);
-    sd.patchNode(ref.node.id, { flags: [...new Set([...(ref.node.flags ?? []).filter((f) => f !== "reverify"), "review"])] });
-  }
 
   private async supported(text: string, evidence: Array<{ path: string; quote: string }>, signal?: AbortSignal): Promise<boolean> {
     if (!this.s.decision.available()) return false; // fail-safe of the semantic check: veto
@@ -418,7 +365,8 @@ export class Reverifier {
           text: replacement.text,
           title: replacement.title,
           kind: n.kind,
-          origin: n.origin === "instructions" ? "instructions" : "harvest",
+          // what the user wrote keeps its standing
+          origin: n.origin === "instructions" || n.origin === "explicit" ? n.origin : "harvest",
           scope: old.scope,
           severity: n.severity,
           urgency: n.urgency,

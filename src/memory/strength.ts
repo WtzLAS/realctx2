@@ -147,8 +147,8 @@ export interface UseSignals {
 }
 
 /**
- * The counters since the user last reviewed the memory (`reviewBaseline`): a review that kept the
- * memory starts its review signals over, so an approved or dismissed flag returns only on new evidence.
+ * The counters since the last decision about the memory (`reviewBaseline`, §6.7.1): one that kept it,
+ * or restoring it, starts its signals over, so a settled flag returns only on new evidence.
  */
 export function sinceReview(node: MemoryNode): UseCounters {
   const base = node.reviewBaseline?.counters;
@@ -158,7 +158,7 @@ export function sinceReview(node: MemoryNode): UseCounters {
   return c;
 }
 
-/** Memory Worth class of the evidence since the last review: what flags a memory as low value. */
+/** Memory Worth class of the evidence since the last decision: what flags a memory as low value. */
 export function reviewWorthClass(node: MemoryNode): WorthClass {
   return worthClass(sinceReview(node));
 }

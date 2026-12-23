@@ -10,8 +10,8 @@ realctx2 memory commands:
       Search memories and turns, with scores, layers, scopes and urgency
   /realctx2 inspect <id> [--project-root <dir>]
       Details of any ID
-  /realctx2 review [--low-value | --harm | --conflicts | --escalations | --stale-rules | --actor <id>] | review approve|dismiss <id>
-      Review queue: browse pending items and their details; approve, dismiss, edit, pin or forget
+  /realctx2 decisions [id]
+      What the aux model decided about conflicting, flagged and outdated memories, why, and how to undo it
   /realctx2 remember <text> [--scope global|project] [--project-root <dir>] [--merge-from <id,id,…>] [--kind …] [--severity …] [--urgency …] [--path …] [--command …]
       Add an explicit, pinned memory
   /realctx2 forget <id | query> [--purge] [--reason <text>]
@@ -35,7 +35,7 @@ realctx2 memory commands:
   /realctx2 rules [path] | rules edit <id>
       List the rules in force at a path; edit one rule
   /realctx2 restore <id>
-      Restore a retired memory, or a purged one until the session-end flush
+      Restore a retired, rewritten or merged memory (what replaced it is retired), or a purged one until the session-end flush
   /realctx2 paths [sync | show <path> | stale]
       Reconcile tracked paths; show a path's memories; list stale anchors
   /realctx2 compact [scope]

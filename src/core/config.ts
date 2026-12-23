@@ -155,7 +155,6 @@ export interface Config {
     enabled: boolean;
     maxPerDay: number | null;
     countsTowardBudget: boolean;
-    rules: "auto-mechanical" | "auto" | "review";
     settleMinutes: number;
   };
   paths: {
@@ -301,7 +300,7 @@ export const DEFAULT_CONFIG: Config = {
     hyper: { alpha: 1.0, beta: 0.1, gamma: 1.0, delta: 0.5, eta: 0.1, K: 16, N: 8, lambda: [1 / 1000, 1.0, 0.1] },
   },
   urgency: { gate: "auto", escalateAfter: 2, maxUnshownChecks: 10 },
-  reverify: { enabled: true, maxPerDay: null, countsTowardBudget: false, rules: "auto-mechanical", settleMinutes: 10 },
+  reverify: { enabled: true, maxPerDay: null, countsTowardBudget: false, settleMinutes: 10 },
   paths: { deliver: true, perResultTokens: 600, perTurnTokens: 1500, absentToDeletedDays: 14, moveSimilarity: 0.8, dirMoveShare: 0.6 },
   instructions: {
     deleteAfterIngest: true,

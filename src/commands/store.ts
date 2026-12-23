@@ -2,6 +2,7 @@
 import { restoreClaudeSettings } from "../adapters/claude-code/settings.ts";
 import type { Host } from "../core/host.ts";
 import type { CommandIO, ScopeName } from "../core/types.ts";
+import { describeDecision } from "../memory/resolve.ts";
 import { errMsg } from "../util/errors.ts";
 import { type Parsed, num } from "./args.ts";
 
@@ -34,6 +35,8 @@ export async function maintain(host: Host, io: CommandIO, p: Parsed): Promise<vo
   if (idle) {
     if (idle.embedded) lines.push(`Embedded ${idle.embedded} item(s).`);
     if (idle.reverify && idle.reverify.files) lines.push(`Re-verified ${idle.reverify.files} file(s): ${idle.reverify.changed.length} updated, ${idle.reverify.obsolete.length} retired.`);
+    for (const rec of idle.decided) lines.push(`Decided: ${describeDecision(rec)} (${rec.cause}). ${rec.reason}`);
+    if (idle.decided.length) lines.push("Undo a decision with /realctx2 restore <id>; /realctx2 decisions lists them.");
     if (idle.resliced) lines.push(`Re-sliced ${idle.resliced} changed imported file(s).`);
     for (const pass of idle.passes) {
       const committed = pass.attempts.filter((a) => a.committed).length;

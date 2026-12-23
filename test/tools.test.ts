@@ -3,7 +3,6 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { Layout } from "../src/core/config.ts";
 import { Host } from "../src/core/host.ts";
-import { type ReviewPlan, type ReviewModel, type ReviewProposal, ReviewSession } from "../src/commands/review.ts";
 import type { CommandIO, ToolDef } from "../src/core/types.ts";
 import { rawTurnId } from "../src/storage/turnindex.ts";
 import { promptSection } from "../src/tools/index.ts";
@@ -437,7 +436,7 @@ describe("/realctx2 commands (§10)", () => {
     expect(doctor).toMatch(/✓ project store: 0 node\(s\)/);
     expect(await r.run("nope")).toContain('Unknown command "nope".');
     expect(await r.run("")).toContain("/realctx2 ingest [paths…] [--all] [--include local,rules,global] [--dry-run]");
-    expect(r.host.command().completions!("re")).toEqual(["review", "remember", "restore", "reverify"]);
+    expect(r.host.command().completions!("re")).toEqual(["remember", "restore", "reverify"]);
     await r.host.shutdown({ spawnWorker: false });
   });
 
@@ -506,7 +505,7 @@ describe("/realctx2 commands (§10)", () => {
     await r.host.shutdown({ spawnWorker: false });
   });
 
-  it("paths, export, compact, maintain, policy and review", async () => {
+  it("paths, export, compact, maintain, policy and decisions", async () => {
     const r = await rig();
     const fact = idOf(await r.run('remember "users rows are soft-deleted via deletedAt." --scope project --path src/db/schema.ts'));
     expect(r.host.memory!.graph.get(fact)!.scope).toBe("project");
@@ -531,15 +530,7 @@ describe("/realctx2 commands (§10)", () => {
     const maintain = await r.run("maintain project");
     expect(maintain).toContain("Paths: ");
     expect(await r.run("policy")).toContain("Evolution policy: ");
-    expect(await r.run("review")).toBe("Nothing to review.");
-    // flagged memories show up, and approving clears the flags
-    r.host.memory!.graph.sd("project").patchNode(fact, { flags: ["stale-rule", "harm"] });
-    const review = await r.run("review --stale-rules");
-    expect(review).toContain(`Rules whose paths are gone (1):\n  [m:${fact}]`);
-    expect(review).not.toContain("Harm");
-    expect(await r.run(`review approve ${fact}`)).toBe(`Approved [m:${fact}]: flags cleared.`);
-    expect(await r.run("review")).toBe("Nothing to review.");
-    expect(await r.run(`review --actor ${r.host.memory!.actorId}`)).toContain(`[m:${fact}]`);
+    expect(await r.run("decisions")).toBe("The aux model has not decided anything about this project's memories yet.");
     expect(await r.run("uninstall")).toContain("realctx2 changed no Claude Code settings");
     await r.host.shutdown({ spawnWorker: false });
   });
@@ -569,540 +560,288 @@ describe("/realctx2 commands (§10)", () => {
     await r.host.shutdown({ spawnWorker: false });
   });
 
-  it("review hands an interactive harness one model of every pending item, and its actions settle them", async () => {
-    const r = await rig();
-    const mem = r.host.memory!;
-    const at = new Date(r.now.t).toISOString();
-    const rule = idOf(await r.run('remember "Callers must use TokenCache.refresh." --kind rule --severity must --scope project --path src/auth/tokenCache.ts'));
-    const old = idOf(await r.run('remember "Callers must await TokenCache.warmup at startup." --kind rule --severity should --scope project --path src/auth/tokenCache.ts'));
-    const a = idOf(await r.run('remember "Deploys run on Fridays." --scope project'));
-    const b = idOf(await r.run('remember "Deploys never run on Fridays." --scope project'));
-    const harmful = idOf(await r.run('remember "Clean the build with rm -rf on the repository root." --scope project'));
-    // what re-verification, the write path, attribution and evolution leave behind
-    mem.review.add({ at, scope: "project", id: rule, kind: "rule-change", suggestion: { text: "Callers must use TokenCache.renew." }, evidence: [{ path: "src/auth/tokenCache.ts", quote: "renew() {}" }] });
-    mem.review.add({ at, scope: "project", id: old, kind: "rule-obsolete", evidence: [{ path: "src/auth/tokenCache.ts", quote: "export class TokenCache" }] });
-    mem.review.add({ at, scope: "project", id: "zz9other", kind: "rule-change", suggestion: { text: "another project's rule" } });
-    const sd = mem.graph.sd("project");
-    for (const id of [rule, old]) sd.patchNode(id, { flags: ["review"] });
-    mem.graph.link(mem.graph.get(a)!, "contradicts", mem.graph.get(b)!);
-    mem.graph.link(mem.graph.get(b)!, "contradicts", mem.graph.get(a)!);
-    mem.graph.commit("project");
-    mem.accounting.bump("project", harmful, "harm", 1.2);
-    mem.accounting.flush(mem.graph, r.host.cfg);
-    expect(mem.graph.get(harmful)!.node.flags).toContain("harm");
-    mem.evoLog.propose({ at, scope: "project", action: { operator: "refine", candidate: 0 }, summary: 'hub "Deploys run on Fridays."' });
-
-    // without the screen: a plain list
-    const text = await r.run("review");
-    expect(text).toContain(`Re-verification and proposals (2):\n  [m:${rule}]`);
-    expect(text).toContain("suggested: Callers must use TokenCache.renew.");
-    expect(text).toContain("Conflicts (1):");
-    expect(text).toContain(`Harm (acted on with a harmful effect) (1):\n  [m:${harmful}]`);
-    expect(text).toContain("Legacy strategy proposals (1):\n  refine in project");
-    expect(text).not.toContain("another project's rule"); // the queue is per machine; other projects' items stay out
-
-    // with the screen: the command hands over the model and prints nothing
-    const models: ReviewModel[] = [];
-    r.io.review = async (m) => void models.push(m);
-    expect(await r.run("review")).toBe("");
-    const model = models[0]!;
-    const rows = model.rows();
-    expect(rows.map((x) => x.label)).toEqual(["rule change", "obsolete rule", "conflict", "harm", "strategy proposal"]);
-    const key = (label: string) => rows.find((x) => x.label === label)!.key;
-    const change = model.details(key("rule change"));
-    expect(change).toContain("Current text\n  Callers must use TokenCache.refresh.");
-    expect(change).toContain("Suggested text\n  Callers must use TokenCache.renew.");
-    expect(change).toContain('src/auth/tokenCache.ts  "renew() {}"');
-    expect(change).toContain("Memory Worth"); // the memory's own details follow
-    expect(model.actions(key("rule change")).map((x) => `${x.key} ${x.id}`)).toEqual(["a approve", "d dismiss", "e edit", "f forget", "p unpin"]); // remembered by the user: pinned
-    expect(model.actions(key("strategy proposal")).map((x) => x.id)).toEqual(["dismiss"]);
-    expect(model.actions(key("rule change"))[0]!.confirm).toBe(`Replace the text of [m:${rule}] with the suggested text?`);
-
-    // approve applies the suggestion and settles the item
-    expect(model.run(key("rule change"), "approve")).toEqual({ ok: true, message: `Approved [m:${rule}]: the suggested text was applied.` });
-    let n = mem.graph.get(rule)!.node;
-    expect(n.text).toBe("Callers must use TokenCache.renew.");
-    expect(n.flags ?? []).not.toContain("review");
-    expect(n.verifiedAt).toBe(at);
-    expect(mem.review.list().map((x) => x.id)).not.toContain(rule);
-    // dismissing an obsolete verdict keeps the rule, verified against the file as it is now
-    expect(model.run(key("obsolete rule"), "dismiss").ok).toBe(true);
-    n = mem.graph.get(old)!.node;
-    expect(n.status).toBe("active");
-    expect(n.flags ?? []).not.toContain("review");
-    expect(n.anchors.every((x) => x.kind !== "file" || x.seenBlob)).toBe(true);
-    // not a conflict: the contradiction goes, both memories stay
-    expect(model.run(key("conflict"), "dismiss").ok).toBe(true);
-    expect(mem.graph.contradictions(mem.graph.get(a)!)).toEqual([]);
-    expect([mem.graph.get(a)!.node.status, mem.graph.get(b)!.node.status]).toEqual(["active", "active"]);
-    // keeping a harmful memory clears the flag; it returns only on new harm since the review
-    expect(model.run(key("harm"), "approve")).toEqual({ ok: true, message: `Approved [m:${harmful}]: flags cleared.` });
-    expect(mem.graph.get(harmful)!.node.reviewBaseline).toMatchObject({ at, counters: { harm: 1.2 } });
-    mem.accounting.bump("project", harmful, "harm", 0.5);
-    mem.accounting.flush(mem.graph, r.host.cfg);
-    expect(mem.graph.get(harmful)!.node.flags ?? []).not.toContain("harm");
-    expect(model.run(key("strategy proposal"), "dismiss")).toEqual({ ok: true, message: "Dropped the strategy proposal." });
-    expect(mem.evoLog.proposals()).toEqual([]);
-    expect(model.rows()).toEqual([]);
-    mem.accounting.bump("project", harmful, "harm", 0.6);
-    mem.accounting.flush(mem.graph, r.host.cfg);
-    model.refresh();
-    expect(model.rows().map((x) => [x.label, x.id])).toEqual([["harm", `[m:${harmful}]`]]);
-    // an action that is not offered for an item does nothing
-    expect(model.run(model.rows()[0]!.key, "edit").ok).toBe(false);
-    await r.host.shutdown({ spawnWorker: false });
-  });
-
-  it("review edits go through the form, are planned first and settle the item when applied", async () => {
-    const r = await rig();
-    const mem = r.host.memory!;
-    const at = new Date(r.now.t).toISOString();
-    const rule = idOf(await r.run('remember "Callers must use TokenCache.refresh." --kind rule --severity must --scope project --path src/auth/tokenCache.ts'));
-    const keep = idOf(await r.run('remember "Staging deploys use the blue cluster." --scope project'));
-    const drop = idOf(await r.run('remember "Staging deploys use the green cluster." --scope project'));
-    mem.review.add({ at, scope: "project", id: rule, kind: "rule-change", suggestion: { text: "Callers must use TokenCache.renew." } });
-    mem.graph.link(mem.graph.get(keep)!, "contradicts", mem.graph.get(drop)!);
-    mem.graph.commit("project");
-    const model = new ReviewSession(r.host, mem);
-    const [change, conflict] = model.rows();
-    expect(conflict!.label).toBe("conflict");
-    // the form is prefilled with the suggested text
-    const form = model.editForm(change!.key)!;
-    expect(form.title).toBe(`Edit [m:${rule}] (prefilled with the suggested text)`);
-    expect(form.prefill).toContain("severity: must\n");
-    expect(form.prefill.endsWith("---\nCallers must use TokenCache.renew.")).toBe(true);
-    const edited = form.prefill.replace("Callers must use TokenCache.renew.", "Callers must use TokenCache.renew; never call fetchToken.").replace("urgency: hint", "urgency: caption");
-    // planning changes nothing yet
-    expect(model.planEdit(change!.key, edited)).toEqual({ ok: true, summary: `[m:${rule}]: text, urgency caption`, preview: ["New text", "  Callers must use TokenCache.renew; never call fetchToken."] });
-    expect(mem.graph.get(rule)!.node.text).toBe("Callers must use TokenCache.refresh.");
-    expect(model.planEdit(change!.key, "no separator")).toEqual({ ok: false, message: "Not applied: the form had no text below the --- line." });
-    const out = model.applyEdit(change!.key, edited);
-    expect(out).toEqual({ ok: true, message: `Updated [m:${rule}]: text, urgency caption. The review is settled.` });
-    expect(mem.graph.get(rule)!.node).toMatchObject({ text: "Callers must use TokenCache.renew; never call fetchToken.", urgency: "caption", urgencyBy: "user" });
-    expect(mem.review.list()).toEqual([]);
-    // an unchanged form plans nothing
-    expect(model.planEdit(conflict!.key, model.editForm(conflict!.key)!.prefill)).toMatchObject({ ok: false, message: expect.stringContaining("No changes") });
-    // keep one side of a conflict: the other is retired (reversibly)
-    const primary = model.rows()[0]!;
-    const other = primary.id === `[m:${keep}]` ? drop : keep;
-    expect(model.run(primary.key, "approve").message).toContain(`Retired [m:${other}]`);
-    expect(mem.graph.get(other)!.node.status).toBe("archived");
-    expect(model.rows()).toEqual([]);
-    await r.host.shutdown({ spawnWorker: false });
-  });
 });
 
-describe("review: the aux model settles a conflict", () => {
-  it("lets the aux model retire either memory, rewrite either, or merge them with edits, after confirmation", async () => {
-    const r = await rig();
+describe("the aux model settles conflicts and flagged memories on its own (§6.7.1)", () => {
+  type Answers = Record<string, unknown>;
+  /** Answer by a phrase of the first memory the model reads. */
+  const answer = (r: Rig, answers: Answers) => r.aux.on("review.resolve", (task) => Object.entries(answers).find(([k]) => task.data[0]!.text.includes(k))?.[1] ?? null);
+  const asked = (r: Rig) => r.aux.calls.filter((c) => c.role === "review.resolve");
+  const current = (r: Rig, id: string) => {
+    const n = r.host.memory!.graph.get(id)!.node;
+    return n.status === "active" && !n.validTo;
+  };
+  /** Two memories that contradict each other; the newer one is what the model reads as CURRENT. */
+  async function conflict(r: Rig, newer: string, older: string, opts: { newer?: string; older?: string } = {}): Promise<{ c: string; o: string }> {
     const mem = r.host.memory!;
-    /** A conflict whose newer memory is the one the item lists ("current"). */
-    const conflict = async (current: string, other: string, opts: { current?: string; other?: string } = {}) => {
-      const o = idOf(await r.run(`remember "${other}" --scope project${opts.other ?? ""}`));
-      r.now.t += 60_000;
-      const c = idOf(await r.run(`remember "${current}" --scope project${opts.current ?? ""}`));
-      mem.graph.link(mem.graph.get(c)!, "contradicts", mem.graph.get(o)!);
-      mem.graph.commit("project");
-      return { c, o };
-    };
-    const port = await conflict("The API listens on port 9090.", "The API listens on port 8080.");
-    const pm = await conflict("Install dependencies with npm.", "Install dependencies with pnpm.");
-    const tests = await conflict("Run the tests with vitest only.", "Run the tests with bun test only.");
-    const cluster = await conflict("Staging deploys use the blue cluster.", "Staging deploys use the green cluster.");
-    const fri = await conflict("Deploys run on Fridays.", "Deploys never run on Fridays; release with `make release`.", { current: " --path src/db/schema.ts", other: " --path src/auth/tokenCache.ts --kind rule --severity must" });
-    const rule = idOf(await r.run('remember "Callers must use TokenCache.refresh." --kind rule --scope project --path src/auth/tokenCache.ts'));
-    mem.review.add({ at: new Date(r.now.t).toISOString(), scope: "project", id: rule, kind: "rule-change", suggestion: { text: "Callers must use TokenCache.renew." } });
-    // the model's answers, by what it reads as CURRENT
-    const answers: Record<string, unknown> = {
-      "port 9090": { decision: "remove-current", reason: "server.ts binds 8080." },
-      "with npm": { decision: "remove-other", reason: "There is a package-lock.json and no pnpm lockfile." },
-      "vitest only": { decision: "rewrite-current", reason: "Both runners are used.", text: "Run the tests with vitest and with bun test; both must pass." },
-      "blue cluster": { decision: "rewrite-other", reason: "Green is production, not staging.", text: "Production deploys use the green cluster." },
-      "run on Fridays": { decision: "merge", reason: "Fridays are frozen except for hotfixes.", text: "Deploys never run on Fridays, except hotfixes with on-call approval; release with `make release`." },
-    };
-    r.aux.on("review.resolve", (task) => Object.entries(answers).find(([k]) => task.data[0]!.text.includes(k))?.[1] ?? null);
-    const model = new ReviewSession(r.host, mem);
-    const row = (id: string) => model.rows().find((x) => x.id === `[m:${id}]`)!;
-    expect(model.rows().filter((x) => x.label === "conflict").map((x) => x.id)).toEqual([port, pm, tests, cluster, fri].map((p) => `[m:${p.c}]`));
-
-    // a conflict-only action: asked first, confirmed afterwards; it never runs as a plain action
-    expect(model.actions(row(port.c).key).map((x) => `${x.key} ${x.label}`)).toEqual(["a keep this", "d dismiss (not a conflict)", "e edit", "f keep other", "p unpin", "m ask model"]);
-    expect(model.actions(row(port.c).key).find((x) => x.id === "resolve")).toMatchObject({ ask: true });
-    expect(model.actions(row(rule).key).map((x) => x.id)).not.toContain("resolve");
-    expect(await model.propose(row(rule).key)).toEqual({ ok: false, message: "Only a conflict or a flagged memory can be settled by the model." });
-    expect(model.run(row(port.c).key, "resolve").ok).toBe(false);
-
-    // remove current
-    let p = await model.propose(row(port.c).key);
-    const task = r.aux.calls.at(-1)!;
-    expect(task.role).toBe("review.resolve");
-    expect(task.data.map((d) => d.label)).toEqual(["CURRENT", "OTHER"]);
-    expect(task.data[0]!.text).toContain(`id: m:${port.c}\nscope: project`);
-    expect(task.data[0]!.text).toContain("origin: explicit");
-    expect(task.data[1]!.text).toContain("text:\nThe API listens on port 8080.");
-    expect((task.schema.properties as Record<string, { enum?: string[] }>).decision!.enum).toEqual(["remove-current", "remove-other", "rewrite-current", "rewrite-other", "merge"]);
-    for (const d of ["- remove-current:", "- remove-other:", "- rewrite-current:", "- rewrite-other:", "- merge:"]) expect(task.instructions).toContain(d);
-    expect(p).toMatchObject({ ok: true, confirm: `The model suggests: retire [m:${port.c}] and keep [m:${port.o}]. Apply it?`, destructive: true, preview: ["Why: server.ts binds 8080.", `Retire [m:${port.c}] "The API listens on port 9090" (reversible with /realctx2 restore)`] });
-    expect(mem.graph.get(port.c)!.node.status).toBe("active"); // asking changed nothing
-    let out = model.applyProposal(row(port.c).key, (p as { plan: ReviewPlan }).plan);
-    expect(out).toEqual({ ok: true, message: `Applied the model's suggestion. Kept [m:${port.o}]; Retired [m:${port.c}] "The API listens on port 9090" (restore with /realctx2 restore ${port.c}).` });
-    expect([mem.graph.get(port.c)!.node.status, mem.graph.get(port.o)!.node.status]).toEqual(["archived", "active"]);
-
-    // remove other
-    p = await model.propose(row(pm.c).key);
-    expect(p).toMatchObject({ ok: true, confirm: `The model suggests: retire [m:${pm.o}] and keep [m:${pm.c}]. Apply it?` });
-    expect(model.applyProposal(row(pm.c).key, (p as { plan: ReviewPlan }).plan).ok).toBe(true);
-    expect([mem.graph.get(pm.c)!.node.status, mem.graph.get(pm.o)!.node.status]).toEqual(["active", "archived"]);
-
-    // rewrite current: the other stays, the contradiction goes
-    p = await model.propose(row(tests.c).key);
-    expect(p).toMatchObject({ ok: true, destructive: false, confirm: `The model suggests: rewrite [m:${tests.c}]; [m:${tests.o}] stays as it is. Apply it?`, preview: ["Why: Both runners are used.", `New text of [m:${tests.c}]`, "  Run the tests with vitest and with bun test; both must pass."] });
-    expect(mem.graph.get(tests.c)!.node.text).toBe("Run the tests with vitest only.");
-    out = model.applyProposal(row(tests.c).key, (p as { plan: ReviewPlan }).plan);
-    expect(out).toEqual({ ok: true, message: `Applied the model's suggestion. Rewrote [m:${tests.c}]; [m:${tests.o}] stays as it is.` });
-    let n = mem.graph.get(tests.c)!.node;
-    expect([n.text, n.title, n.status]).toEqual(["Run the tests with vitest and with bun test; both must pass.", "Run the tests with vitest and with bun test; both must pass", "active"]);
-    expect(mem.graph.get(tests.o)!.node).toMatchObject({ text: "Run the tests with bun test only.", status: "active" });
-    expect(mem.graph.contradictions(mem.graph.get(tests.c)!)).toEqual([]);
-
-    // rewrite other
-    p = await model.propose(row(cluster.c).key);
-    expect(p).toMatchObject({ ok: true, confirm: `The model suggests: rewrite [m:${cluster.o}]; [m:${cluster.c}] stays as it is. Apply it?` });
-    expect(model.applyProposal(row(cluster.c).key, (p as { plan: ReviewPlan }).plan).ok).toBe(true);
-    expect(mem.graph.get(cluster.o)!.node.text).toBe("Production deploys use the green cluster.");
-    expect(mem.graph.get(cluster.c)!.node.text).toBe("Staging deploys use the blue cluster.");
-    expect(mem.graph.contradictions(mem.graph.get(cluster.o)!)).toEqual([]);
-
-    // merge with edits: the current memory takes the merged text and the other's paths; the other is retired
-    const order = ["passive", "caption", "hint", "immediate"];
-    const urgencies = [mem.graph.get(fri.c)!.node.urgency, mem.graph.get(fri.o)!.node.urgency];
-    expect([mem.graph.get(fri.c)!.node.kind, mem.graph.get(fri.c)!.node.severity, mem.graph.get(fri.o)!.node.severity]).toEqual(["fact", undefined, "must"]);
-    p = await model.propose(row(fri.c).key);
-    expect(p).toMatchObject({
-      ok: true,
-      destructive: true,
-      confirm: `The model suggests: merge both into [m:${fri.c}] and retire [m:${fri.o}]. Apply it?`,
-      preview: ["Why: Fridays are frozen except for hotfixes.", `Merged text of [m:${fri.c}]`, "  Deploys never run on Fridays, except hotfixes with on-call approval; release with `make release`.", `Retire [m:${fri.o}] "Deploys never run on Fridays; release with \`make release\`" (reversible with /realctx2 restore)`],
-    });
-    out = model.applyProposal(row(fri.c).key, (p as { plan: ReviewPlan }).plan);
-    expect(out).toEqual({ ok: true, message: `Applied the model's suggestion. Merged [m:${fri.o}] into [m:${fri.c}]; [m:${fri.o}] is retired (restore with /realctx2 restore ${fri.o}).` });
-    n = mem.graph.get(fri.c)!.node;
-    expect(n.text).toBe("Deploys never run on Fridays, except hotfixes with on-call approval; release with `make release`.");
-    expect(mem.paths.displayAnchors(mem.graph.get(fri.c)!).map((a) => a.at).sort()).toEqual(["src/auth/tokenCache.ts", "src/db/schema.ts"]);
-    // the merged memory keeps the stronger gate: the other was a MUST rule
-    expect([n.kind, n.severity, n.urgency]).toEqual(["rule", "must", urgencies.sort((x, y) => order.indexOf(y) - order.indexOf(x))[0]]);
-    expect(mem.graph.get(fri.o)!.node).toMatchObject({ status: "archived", statusReason: `retired: merged into [m:${fri.c}] in review` });
-    expect(model.rows().map((x) => x.label)).toEqual(["rule change"]); // every conflict is settled
-    await r.host.shutdown({ spawnWorker: false });
-  });
-
-  it("refuses suggestions it cannot carry out, and plans for memories that changed meanwhile", async () => {
-    const r = await rig();
-    const mem = r.host.memory!;
-    const o = idOf(await r.run('remember "Logs go to /var/log/app." --scope project'));
+    const o = idOf(await r.run(`remember "${older}" --scope project${opts.older ?? ""}`));
     r.now.t += 60_000;
-    const c = idOf(await r.run('remember "Logs go to stdout only." --scope project'));
+    const c = idOf(await r.run(`remember "${newer}" --scope project${opts.newer ?? ""}`));
     mem.graph.link(mem.graph.get(c)!, "contradicts", mem.graph.get(o)!);
+    mem.graph.link(mem.graph.get(o)!, "contradicts", mem.graph.get(c)!);
     mem.graph.commit("project");
-    const model = new ReviewSession(r.host, mem);
-    const key = model.rows()[0]!.key;
-    const replies: unknown[] = [null, { decision: "keep-both", reason: "x" }, { decision: "merge", reason: "x" }, { decision: "rewrite-current", reason: "x", text: "Logs go to stdout only." }, { decision: "rewrite-other", reason: "Containers log to stdout.", text: "Logs went to /var/log/app before the move to containers." }];
-    r.aux.on("review.resolve", () => {
-      const next = replies.shift();
-      if (next === null) throw new Error("timeout after 120 s");
-      return next;
+    return { c, o };
+  }
+
+  it("retires, rewrites, merges or keeps the memories of a conflict during maintenance, and logs each decision", async () => {
+    const r = await rig();
+    const mem = r.host.memory!;
+    const port = await conflict(r, "The API listens on port 9090.", "The API listens on port 8080.");
+    const pm = await conflict(r, "Install dependencies with npm.", "Install dependencies with pnpm.");
+    const tests = await conflict(r, "Run the tests with vitest only.", "Run the tests with bun test only.");
+    const cluster = await conflict(r, "Staging deploys use the blue cluster.", "Staging deploys use the green cluster.");
+    const fri = await conflict(r, "Deploys run on Fridays.", "Deploys never run on Fridays; release with `make release`.", { newer: " --path src/db/schema.ts", older: " --path src/auth/tokenCache.ts --kind rule --severity must" });
+    const logs = await conflict(r, "The worker logs to stdout.", "The API logs to a file.");
+    const cache = await conflict(r, "The cache lives for an hour.", "The cache lives for a day.");
+    answer(r, {
+      "port 9090": { decision: "remove-current", reason: "server.ts binds 8080." },
+      "with npm": { decision: "remove-other", reason: "There is a package-lock.json." },
+      "vitest only": { decision: "rewrite-current", reason: "Both runners are used.", text: "Run the tests with vitest and with bun test; both must pass." },
+      "blue cluster": { decision: "rewrite-other", reason: "Green is production.", text: "Production deploys use the green cluster." },
+      "run on Fridays": { decision: "merge", reason: "Fridays are frozen except for hotfixes.", text: "Deploys never run on Fridays, except hotfixes; release with `make release`." },
+      "worker logs": { decision: "keep-both", reason: "They are about different programs." },
+      "for an hour": { decision: "unclear", reason: "The TTL comes from the environment." },
     });
-    expect(await model.propose(key)).toEqual({ ok: false, message: "The model gave no usable answer: timeout after 120 s. Nothing changed." });
-    expect(await model.propose(key)).toEqual({ ok: false, message: 'The model chose "keep-both", which is not possible here. Nothing changed.' });
-    expect(await model.propose(key)).toEqual({ ok: false, message: "The model chose merge but gave no new text. Nothing changed." });
-    expect(await model.propose(key)).toEqual({ ok: false, message: `The model chose rewrite-current but left the text of [m:${c}] as it is. Nothing changed.` });
-    const p = await model.propose(key);
-    expect(p.ok).toBe(true);
-    // the other memory was edited after the model read it: the plan is stale
-    mem.graph.sd("project").patchNode(o, { text: "Logs go to /var/log/app on the VM." });
-    expect(model.applyProposal(key, (p as { plan: ReviewPlan }).plan)).toEqual({ ok: false, message: "The memories changed after the model read them: nothing was applied. Ask again." });
-    expect(mem.graph.get(o)!.node.text).toBe("Logs go to /var/log/app on the VM.");
-    // without an aux model: nothing is asked
-    r.aux.isAvailable = false;
-    const calls = r.aux.calls.length;
-    expect(await model.propose(key)).toEqual({ ok: false, message: "No aux model is available right now: nothing changed." });
-    expect(r.aux.calls).toHaveLength(calls);
-    // a stopped request changes nothing
-    r.aux.isAvailable = true;
-    const stop = new AbortController();
-    r.aux.on("review.resolve", () => (stop.abort(), { decision: "remove-other", reason: "x" }));
-    expect(await model.propose(key, stop.signal)).toEqual({ ok: false, message: "Stopped asking the model: nothing changed." });
-    expect(model.rows()).toHaveLength(1);
+    const out = await r.run("maintain project");
+    expect(asked(r)).toHaveLength(7);
+    const task = asked(r)[0]!;
+    expect(task.data.map((d) => d.label)).toEqual(["CURRENT", "OTHER"]);
+    expect(task.data[0]!.text).toContain("origin: explicit");
+    expect(task.tools).toBeUndefined(); // the role's read-only tools
+    expect(task.instructions).toContain("no person checks it first");
+    expect(out).toContain(`Decided: retired [m:${port.c}], kept [m:${port.o}] (conflict). server.ts binds 8080.`);
+
+    expect([current(r, port.c), current(r, port.o)]).toEqual([false, true]);
+    expect([current(r, pm.c), current(r, pm.o)]).toEqual([true, false]);
+    const log = mem.decisionLog.list();
+    const of = (id: string) => log.find((x) => x.about.includes(id))!;
+    // a rewrite is a new memory: the old one keeps its text, as history
+    const vitest = of(tests.c);
+    expect(vitest).toMatchObject({ decision: "rewrite", gone: [tests.c], cause: "conflict", reason: "Both runners are used." });
+    expect(mem.graph.get(vitest.result!)!.node).toMatchObject({ text: "Run the tests with vitest and with bun test; both must pass.", origin: "explicit", pinned: true });
+    expect(mem.graph.get(tests.c)!.node.text).toBe("Run the tests with vitest only.");
+    expect([current(r, tests.c), current(r, tests.o)]).toEqual([false, true]);
+    expect(mem.graph.contradictions(mem.graph.get(tests.o)!)).toEqual([]);
+    expect(of(cluster.c)).toMatchObject({ decision: "rewrite", gone: [cluster.o] });
+    // a merge replaces both, applies wherever either did, and keeps the stronger standing
+    const merged = mem.graph.get(of(fri.c).result!)!;
+    expect(of(fri.c)).toMatchObject({ decision: "merge", gone: [fri.c, fri.o] });
+    expect(merged.node).toMatchObject({ kind: "rule", severity: "must", pinned: true });
+    expect(mem.paths.liveSpecs(merged).map((x) => x.spec).sort()).toEqual(["src/auth/tokenCache.ts", "src/db/schema.ts"]);
+    expect([current(r, fri.c), current(r, fri.o)]).toEqual([false, false]);
+    // only the merged rule is in force; the two it replaced are not delivered any more
+    expect(mem.delivery.rulesAt("src/auth/tokenCache.ts").map((x) => x.ref.node.id)).toEqual([merged.node.id]);
+    const found = (await mem.retriever.retrieve("deploys on Fridays", { count: false })).map((h) => h.ref.node.id);
+    expect(found).toContain(merged.node.id);
+    expect(found.filter((id) => id === fri.c || id === fri.o)).toEqual([]);
+    // keeping both ends the conflict; an unclear one stays marked, and neither is asked about again
+    expect(mem.graph.contradictions(mem.graph.get(logs.c)!)).toEqual([]);
+    expect(mem.graph.contradictions(mem.graph.get(cache.c)!).map((x) => x.node.id)).toEqual([cache.o]);
+    expect(mem.resolver.pending()).toEqual([]);
+    await r.run("maintain project");
+    expect(asked(r)).toHaveLength(7);
+    // new wording is a new question
+    mem.graph.sd("project").patchNode(cache.o, { text: "The cache lives for a day in production." });
+    expect(mem.resolver.pending().map((p) => p.kind)).toEqual(["conflict"]);
+
+    const shown = await r.run(`decisions ${tests.c}`);
+    expect(shown).toContain(`rewrote [m:${tests.c}] as [m:${vitest.result}], kept [m:${tests.o}] (conflict)\n  why: Both runners are used.\n  was [m:${tests.c}]: Run the tests with vitest only.\n  now [m:${vitest.result}]: Run the tests with vitest and with bun test; both must pass.\n  undo: /realctx2 restore ${tests.c}`);
+    expect(shown).not.toContain(port.c);
+    expect(await r.run("decisions")).toContain("newest first (7)");
+    expect(await r.run("decisions")).toContain("1 item(s) wait for a decision");
+    expect(await r.run("status")).toContain("Memory decisions by the aux model: 7 in the last 7 days, 1 waiting for idle time (/realctx2 decisions)");
+    // the log names memories by ID only
+    expect(readFileSync(join(r.home, "decisions.jsonl"), "utf8")).not.toContain("Run the tests with");
     await r.host.shutdown({ spawnWorker: false });
   });
-});
 
-describe("review: the aux model settles a flagged memory", () => {
-  it("lets the aux model keep, retire or rewrite a flagged memory (its text or, for a stale rule, its paths), after confirmation", async () => {
+  it("keeps, retires or rewrites flagged memories, the user's own rules included", async () => {
     const r = await rig();
     const mem = r.host.memory!;
     const sd = mem.graph.sd("project");
     const at = new Date(r.now.t).toISOString();
-    // harm, from attribution
     const harmful = idOf(await r.run('remember "Clean the build with git clean -fdx." --scope project'));
     mem.accounting.bump("project", harmful, "harm", 1.2);
     mem.accounting.flush(mem.graph, r.host.cfg);
-    // escalated, then made dormant as low value by the lifecycle
-    const escalated = idOf(await r.run('remember "Callers must await TokenCache.warmup at startup." --kind rule --severity should --scope project'));
-    sd.patchNode(escalated, { flags: ["escalated"] });
-    const low = idOf(await r.run('remember "The repo has some scripts for various things one might need to do." --scope project'));
-    sd.patchNode(low, { flags: ["low-value"], status: "dormant", statusReason: "forgetting: low Memory Worth" });
-    // a pinned rule whose file was deleted: the code moved to src/auth/session/tokens.ts
+    // the user set its urgency, and agents keep breaking it
+    const broken = idOf(await r.run('remember "Callers must await TokenCache.warmup at startup." --kind rule --severity must --scope project --urgency hint'));
+    sd.patchNode(broken, { urgencyBy: "user" });
+    mem.accounting.bump("project", broken, "violations_hint", 2);
+    mem.accounting.flush(mem.graph, r.host.cfg);
+    expect(mem.graph.get(broken)!.node).toMatchObject({ pinned: true, flags: ["violated"] });
+    const kept = idOf(await r.run('remember "Never log access tokens." --kind rule --severity must --scope project --urgency hint'));
+    sd.patchNode(kept, { urgencyBy: "user" });
+    mem.accounting.bump("project", kept, "violations_hint", 2);
+    mem.accounting.flush(mem.graph, r.host.cfg);
+    // a rule whose file was deleted: the code moved
     const stale = idOf(await r.run('remember "Callers must use TokenCache.refresh, never the raw fetch." --kind rule --severity must --scope project --path src/auth/tokenCache.ts'));
     rmSync(join(r.repo, "src/auth/tokenCache.ts"));
-    write(r.repo, "src/auth/session/tokens.ts", "export class TokenCache {\n  refresh(): Promise<void> { return renew(); }\n}\n");
+    write(r.repo, "src/auth/session/tokens.ts", "export class TokenCache { refresh() {} }\n");
     for (const a of mem.graph.get(stale)!.node.anchors) sd.setAnchor(stale, { ...a, status: "stale", staleAt: at });
     sd.patchNode(stale, { flags: ["stale-rule"] });
+    // not asked about: raised urgency is itself the response, and a dormant memory expires on its own
+    const escalated = idOf(await r.run('remember "Format with npm run fmt." --kind rule --scope project'));
+    sd.patchNode(escalated, { flags: ["escalated"] });
+    const dormant = idOf(await r.run('remember "The repo has some scripts." --scope project'));
+    sd.patchNode(dormant, { flags: ["low-value"], status: "dormant", statusReason: "forgetting: low Memory Worth", statusAt: at });
     mem.graph.commit("project");
-    const answers: Record<string, unknown> = {
-      "git clean": { decision: "keep", reason: "The harm came from an unrelated failing test; git clean -fdx is the documented way." },
+    answer(r, {
+      "git clean": { decision: "rewrite", reason: "It deleted untracked work.", text: "Clean the build with `make clean`; never run git clean." },
       warmup: { decision: "retire", reason: "TokenCache has no warmup method any more." },
-      "some scripts": { decision: "rewrite", reason: "Too vague to act on; package.json defines the scripts.", text: "Format with npm run fmt and lint with npm run lint before committing." },
-      "raw fetch": { decision: "rewrite", reason: "TokenCache moved to src/auth/session/tokens.ts; the rule still holds.", paths: ["src/auth/session/tokens.ts"] },
-    };
-    r.aux.on("review.resolve", (task) => Object.entries(answers).find(([k]) => task.data[0]!.text.includes(k))?.[1] ?? null);
-    const model = new ReviewSession(r.host, mem);
-    const row = (id: string) => model.rows().find((x) => x.id === `[m:${id}]`)!;
-    expect([harmful, escalated, low, stale].map((id) => row(id).label)).toEqual(["harm", "escalated", "low value", "stale rule"]);
-    expect(model.actions(row(harmful).key).map((x) => `${x.key} ${x.label}`)).toEqual(["a approve (keep)", "d dismiss", "e edit", "f forget", "p unpin", "m ask model"]);
-    expect(model.actions(row(harmful).key).at(-1)).toMatchObject({ id: "resolve", ask: true, confirm: `Let the aux model decide: keep, retire or rewrite [m:${harmful}]? Nothing changes until you confirm its suggestion.` });
+      "access tokens": { decision: "keep", reason: "It still holds." },
+      "raw fetch": { decision: "rewrite", reason: "TokenCache moved.", paths: ["src/auth/session/tokens.ts"] },
+    });
+    const done = await mem.resolver.run({ max: 10 });
+    expect(done.map((d) => [d.cause, d.decision]).sort()).toEqual([["harm", "rewrite"], ["stale-rule", "rewrite"], ["violated", "keep"], ["violated", "retire"]]);
+    const task = asked(r).find((c) => c.data[0]!.text.includes("git clean"))!;
+    expect(task.data[1]!.text).toContain("harm 1.2");
+    expect(task.instructions).toContain("- harm: ");
+    expect(task.instructions).not.toContain("- stale-rule: "); // only its own flags are explained
 
-    // keep: the flags go, the memory stays as it is
-    let p = await model.propose(row(harmful).key);
-    let task = r.aux.calls.at(-1)!;
-    expect(task.role).toBe("review.resolve");
-    expect(task.data.map((d) => d.label)).toEqual(["MEMORY", "WHY FLAGGED"]);
-    expect(task.data[0]!.text).toContain(`id: m:${harmful}\nscope: project`);
-    expect(task.data[1]!.text).toContain("harm: acted on with a harmful effect (harm 1.20)");
-    expect(task.data[1]!.text).toContain("signals since it was written: delivered 0, used 0 (succeeded 0, failed 0), ignored while relevant 0, contradicted 0, harm 1.2,");
-    expect((task.schema.properties as Record<string, { enum?: string[] }>).decision!.enum).toEqual(["keep", "retire", "rewrite"]);
-    expect(Object.keys(task.schema.properties as object)).toEqual(["decision", "reason", "text", "paths"]);
-    for (const d of ["- keep:", "- retire:", "- rewrite:", "- harm: Agents who acted on it ended up worse off."]) expect(task.instructions).toContain(d);
-    expect(task.instructions).not.toContain("- stale-rule:"); // only its own flags are explained
-    expect(p).toMatchObject({ ok: true, destructive: false, confirm: `The model suggests: keep [m:${harmful}] as it is. Apply it?`, preview: ["Why: The harm came from an unrelated failing test; git clean -fdx is the documented way.", "Its flags (harm) are cleared and it counts as verified"] });
-    expect(mem.graph.get(harmful)!.node.flags).toContain("harm"); // asking changed nothing
-    let out = model.applyProposal(row(harmful).key, (p as { plan: ReviewPlan }).plan);
-    expect(out).toEqual({ ok: true, message: `Applied the model's suggestion. Approved [m:${harmful}]: flags cleared.` });
-    expect(mem.graph.get(harmful)!.node).toMatchObject({ status: "active", text: "Clean the build with git clean -fdx.", verifiedAt: at, reviewBaseline: { at, counters: { harm: 1.2 } } });
-    expect(mem.graph.get(harmful)!.node.flags ?? []).not.toContain("harm");
-
-    // retire
-    p = await model.propose(row(escalated).key);
-    expect(r.aux.calls.at(-1)!.instructions).toContain("- escalated: Agents kept breaking it");
-    expect(p).toMatchObject({ ok: true, destructive: true, confirm: `The model suggests: retire [m:${escalated}]. Apply it?`, preview: ["Why: TokenCache has no warmup method any more.", `Retire [m:${escalated}] "Callers must await TokenCache.warmup at startup" (reversible with /realctx2 restore)`] });
-    out = model.applyProposal(row(escalated).key, (p as { plan: ReviewPlan }).plan);
-    expect(out).toEqual({ ok: true, message: `Applied the model's suggestion. Retired [m:${escalated}] "Callers must await TokenCache.warmup at startup" (restore with /realctx2 restore ${escalated}).` });
-    expect(mem.graph.get(escalated)!.node.status).toBe("archived");
-
-    // rewrite the text: a dormant low-value memory comes back with the new text
-    p = await model.propose(row(low).key);
-    expect(r.aux.calls.at(-1)!.data[1]!.text).toContain("status: dormant (forgetting: low Memory Worth)");
-    expect(p).toMatchObject({ ok: true, destructive: false, confirm: `The model suggests: rewrite [m:${low}]. Apply it?`, preview: ["Why: Too vague to act on; package.json defines the scripts.", `New text of [m:${low}]`, "  Format with npm run fmt and lint with npm run lint before committing.", "Its flags (low value) are cleared and it counts as verified; it becomes active again"] });
-    out = model.applyProposal(row(low).key, (p as { plan: ReviewPlan }).plan);
-    expect(out).toEqual({ ok: true, message: `Applied the model's suggestion. Updated [m:${low}]: text. Its flags are cleared; it is active again.` });
-    let n = mem.graph.get(low)!.node;
-    expect([n.text, n.title, n.status]).toEqual(["Format with npm run fmt and lint with npm run lint before committing.", "Format with npm run fmt and lint with npm run lint before committing", "active"]);
-    expect(n.flags ?? []).not.toContain("low-value"); // ("revived" marks the wake-up, as for approve)
-
-    // rewrite the paths of a stale rule: it follows the code to its new file, the text stays
-    p = await model.propose(row(stale).key);
-    task = r.aux.calls.at(-1)!;
-    expect(task.data[0]!.text).toContain("stale paths (deleted or moved): src/auth/tokenCache.ts");
-    expect(task.data[0]!.text).not.toMatch(/\npaths: /);
-    expect(task.instructions).toContain("- stale-rule: The paths it applied to were deleted or moved");
-    expect(p).toMatchObject({ ok: true, confirm: `The model suggests: rewrite [m:${stale}]. Apply it?`, preview: ["Why: TokenCache moved to src/auth/session/tokens.ts; the rule still holds.", "New paths: src/auth/session/tokens.ts (instead of src/auth/tokenCache.ts)", "Its flags (stale rule) are cleared and it counts as verified"] });
-    out = model.applyProposal(row(stale).key, (p as { plan: ReviewPlan }).plan);
-    expect(out).toEqual({ ok: true, message: `Applied the model's suggestion. Updated [m:${stale}]: anchors. Its flags are cleared.` });
-    n = mem.graph.get(stale)!.node;
-    expect([n.text, n.kind, n.severity, n.flags ?? []]).toEqual(["Callers must use TokenCache.refresh, never the raw fetch.", "rule", "must", []]);
-    expect(mem.paths.displayAnchors(mem.graph.get(stale)!).filter((a) => a.anchor.status === "live").map((a) => a.at)).toEqual(["src/auth/session/tokens.ts"]);
-    expect(mem.delivery.rulesAt("src/auth/session/tokens.ts").map((x) => x.ref.node.id)).toContain(stale);
-    expect(model.rows()).toEqual([]);
+    // the user's own pinned MUST rule was retired without asking anyone
+    expect(mem.graph.get(broken)!.node).toMatchObject({ status: "archived", statusReason: "retired: TokenCache has no warmup method any more." });
+    const clean = mem.graph.get(done.find((d) => d.gone.includes(harmful))!.result!)!.node;
+    expect(clean).toMatchObject({ text: "Clean the build with `make clean`; never run git clean.", counters: { harm: 0 } });
+    // the stale rule follows its code, with the text as it was
+    const moved = mem.graph.get(done.find((d) => d.gone.includes(stale))!.result!)!;
+    expect(moved.node.text).toBe("Callers must use TokenCache.refresh, never the raw fetch.");
+    expect(mem.paths.displayAnchors(moved).map((a) => a.at)).toEqual(["src/auth/session/tokens.ts"]);
+    expect(mem.delivery.rulesAt("src/auth/session/tokens.ts").map((x) => x.ref.node.id)).toContain(moved.node.id);
+    // a kept rule is flagged again only by new violations
+    expect(mem.graph.get(kept)!.node.flags).toEqual([]);
+    mem.accounting.bump("project", kept, "violations_hint", 1);
+    mem.accounting.flush(mem.graph, r.host.cfg);
+    expect(mem.graph.get(kept)!.node.flags).toEqual([]);
+    mem.accounting.bump("project", kept, "violations_hint", 1);
+    mem.accounting.flush(mem.graph, r.host.cfg);
+    expect(mem.graph.get(kept)!.node.flags).toEqual(["violated"]);
+    expect(mem.resolver.pending()).toHaveLength(1);
+    expect([mem.graph.get(escalated)!.node.status, mem.graph.get(dormant)!.node.status]).toEqual(["active", "dormant"]);
     await r.host.shutdown({ spawnWorker: false });
   });
 
-  it("review approve <id> settles every item of a memory, also when the first one settles the rest", async () => {
+  it("restore undoes any decision as a whole, and the same grounds do not repeat it", async () => {
     const r = await rig();
     const mem = r.host.memory!;
-    const id = idOf(await r.run('remember "Callers must await TokenCache.warmup at startup." --kind rule --scope project --path src/auth/tokenCache.ts'));
-    // re-verification found the rule obsolete, and its path is gone too
-    mem.graph.sd("project").patchNode(id, { flags: ["review", "stale-rule"] });
-    mem.graph.commit("project");
-    mem.review.add({ at: new Date(r.now.t).toISOString(), scope: "project", id, kind: "rule-obsolete" });
-    expect(new ReviewSession(r.host, mem).keysFor(id)).toEqual([`q:${id}`, `f:${id}`]);
-    expect(await r.run(`review approve ${id}`)).toBe(`Approved [m:${id}]: retired as obsolete.`);
-    expect(mem.graph.get(id, { includePurged: true })!.node.status).toBe("archived");
-    expect(await r.run("review")).toBe("Nothing to review.");
-    await r.host.shutdown({ spawnWorker: false });
-  });
-
-  it("refuses suggestions it cannot carry out, and plans for a memory that changed meanwhile", async () => {
-    const r = await rig();
-    const mem = r.host.memory!;
-    const id = idOf(await r.run('remember "Use the staging database for load tests." --scope project --path src/db/schema.ts'));
-    mem.graph.sd("project").patchNode(id, { flags: ["rewrite-candidate"] });
-    mem.graph.commit("project");
-    mem.review.add({ at: new Date(r.now.t).toISOString(), scope: "project", id, kind: "rule-obsolete" });
-    const model = new ReviewSession(r.host, mem);
-    const key = model.rows().find((x) => x.label === "rewrite candidate")!.key;
-    // a queued re-verification verdict already is the aux model's answer: it is not asked again
-    const queued = model.rows().find((x) => x.label === "obsolete rule")!.key;
-    expect(model.actions(queued).map((x) => x.id)).not.toContain("resolve");
-    expect(await model.propose(queued)).toEqual({ ok: false, message: "Only a conflict or a flagged memory can be settled by the model." });
-    const replies: unknown[] = [
-      { decision: "merge", reason: "x", text: "y" },
-      { decision: "rewrite", reason: "x" },
-      { decision: "rewrite", reason: "x", text: "Use the staging database for load tests.", paths: ["src/db/schema.ts"] },
-      { decision: "rewrite", reason: "x", paths: ["src/db/schema.ts", "src/db/nowhere.ts"] },
-      { decision: "rewrite", reason: "Load tests need their own database.", text: "Run load tests against the loadtest database, never staging.", paths: ["src/db/", "**/*.load.ts"] },
-    ];
-    r.aux.on("review.resolve", () => replies.shift());
-    expect(await model.propose(key)).toEqual({ ok: false, message: 'The model chose "merge", which is not possible here. Nothing changed.' });
-    expect(await model.propose(key)).toEqual({ ok: false, message: `The model chose rewrite but changed neither the text nor the paths of [m:${id}]. Nothing changed.` });
-    expect(await model.propose(key)).toEqual({ ok: false, message: `The model chose rewrite but changed neither the text nor the paths of [m:${id}]. Nothing changed.` });
-    expect(await model.propose(key)).toEqual({ ok: false, message: "The model chose rewrite with paths that do not exist here (src/db/nowhere.ts). Nothing changed." });
-    const p = await model.propose(key);
-    expect(p).toMatchObject({ ok: true, preview: ["Why: Load tests need their own database.", `New text of [m:${id}]`, "  Run load tests against the loadtest database, never staging.", "New paths: src/db/, **/*.load.ts (instead of src/db/schema.ts)", "Its flags (rewrite candidate) are cleared and it counts as verified"] });
-    // a plan for one item is not applied to another
-    expect(model.applyProposal(queued, (p as { plan: ReviewPlan }).plan)).toEqual({ ok: false, message: "This item is no longer pending." });
-    // the memory was edited after the model read it: the plan is stale
-    mem.graph.sd("project").patchNode(id, { text: "Use the staging database for load tests on weekends." });
-    expect(model.applyProposal(key, (p as { plan: ReviewPlan }).plan)).toEqual({ ok: false, message: "The memory changed after the model read it: nothing was applied. Ask again." });
-    expect(mem.graph.get(id)!.node).toMatchObject({ text: "Use the staging database for load tests on weekends.", flags: ["rewrite-candidate"] });
-    expect(mem.paths.displayAnchors(mem.graph.get(id)!).map((a) => a.at)).toEqual(["src/db/schema.ts"]);
-    await r.host.shutdown({ spawnWorker: false });
-  });
-});
-
-describe("review: the user edits the model's suggestion before applying it", () => {
-  type Suggested = Extract<ReviewProposal, { ok: true }>;
-  const HELP = ["# Lines above the --- line that start with # are ignored.", "# Save to see your edit before anything is applied; close without saving to keep the suggestion as it was."];
-
-  it("edits a suggested merge or rewrite of a conflict: the edit is checked like the model's answer and applied only after confirmation", async () => {
-    const r = await rig();
-    const mem = r.host.memory!;
-    const conflict = async (current: string, other: string) => {
-      const o = idOf(await r.run(`remember "${other}" --scope project`));
-      r.now.t += 60_000;
-      const c = idOf(await r.run(`remember "${current}" --scope project`));
-      mem.graph.link(mem.graph.get(c)!, "contradicts", mem.graph.get(o)!);
-      mem.graph.commit("project");
-      return { c, o };
-    };
-    const fri = await conflict("Deploys run on Fridays.", "Deploys never run on Fridays.");
-    const tests = await conflict("Run the tests with vitest only.", "Run the tests with bun test only.");
-    const port = await conflict("The API listens on port 9090.", "The API listens on port 8080.");
-    const answers: Record<string, unknown> = {
-      "run on Fridays": { decision: "merge", reason: "Fridays are frozen except for hotfixes.", text: "Deploys never run on Fridays, except hotfixes." },
-      "vitest only": { decision: "rewrite-current", reason: "Both runners are used.", text: "Run the tests with vitest and with bun test." },
+    const fri = await conflict(r, "Deploys run on Fridays.", "Deploys never run on Fridays.");
+    const port = await conflict(r, "The API listens on port 9090.", "The API listens on port 8080.");
+    answer(r, {
+      "run on Fridays": { decision: "merge", reason: "Hotfixes only.", text: "Deploys run on Fridays only for hotfixes." },
       "port 9090": { decision: "remove-current", reason: "server.ts binds 8080." },
-    };
-    r.aux.on("review.resolve", (task) => Object.entries(answers).find(([k]) => task.data[0]!.text.includes(k))?.[1] ?? null);
-    const model = new ReviewSession(r.host, mem);
-    const row = (id: string) => model.rows().find((x) => x.id === `[m:${id}]`)!;
-
-    // the merge: its text opens in the editor
-    let key = row(fri.c).key;
-    let p = (await model.propose(key)) as Suggested;
-    const form = model.proposalForm(key, p.plan)!;
-    expect(form.title).toBe(`Edit the model's suggestion for [m:${fri.c}]`);
-    expect(form.prefill).toBe([`# Editing the merged text that goes into [m:${fri.c}] ([m:${fri.o}] is retired), as the aux model suggested it.`, ...HELP, "---", "Deploys never run on Fridays, except hotfixes."].join("\n"));
-    // an edit that cannot be used: the suggestion stands, and the edit can be fixed
-    expect(model.reviseProposal(key, p.plan, "Deploys never run on Fridays.")).toEqual({ ok: false, fixable: true, message: "the form has no --- line above the text" });
-    expect(model.reviseProposal(key, p.plan, form.prefill.replace(/---\n[^]*$/, "---\n  \n"))).toEqual({ ok: false, fixable: true, message: "the text below the --- line is empty" });
-    // the edited suggestion; a # line below --- is text, not a comment
-    const merged = "Deploys never run on Fridays, except hotfixes.\n# Hotfixes\nA hotfix needs on-call approval.";
-    const revised = model.reviseProposal(key, p.plan, form.prefill.replace("except hotfixes.", "except hotfixes.\n# Hotfixes\nA hotfix needs on-call approval.")) as Suggested;
-    expect(revised).toMatchObject({
-      ok: true,
-      destructive: true,
-      confirm: `Your edit of the model's suggestion: merge both into [m:${fri.c}] and retire [m:${fri.o}]. Apply it?`,
-      preview: ["The model's reason: Fridays are frozen except for hotfixes.", `Merged text of [m:${fri.c}]`, "  Deploys never run on Fridays, except hotfixes.", "  # Hotfixes", "  A hotfix needs on-call approval.", `Retire [m:${fri.o}] "Deploys never run on Fridays" (reversible with /realctx2 restore)`],
     });
-    expect(revised.plan).toEqual({ ...p.plan, text: merged, edited: true });
-    expect(mem.graph.get(fri.c)!.node.text).toBe("Deploys run on Fridays."); // editing changed nothing
-    // editing again starts from the edit
-    expect(model.proposalForm(key, revised.plan)!.prefill.endsWith(`---\n${merged}`)).toBe(true);
-    expect(model.applyProposal(key, revised.plan)).toEqual({ ok: true, message: `Applied the model's suggestion as you edited it. Merged [m:${fri.o}] into [m:${fri.c}]; [m:${fri.o}] is retired (restore with /realctx2 restore ${fri.o}).` });
-    expect(mem.graph.get(fri.c)!.node.text).toBe(merged);
-    expect(mem.graph.get(fri.o)!.node.status).toBe("archived");
+    await mem.resolver.run();
+    const merged = mem.decisionLog.list().find((d) => d.decision === "merge")!.result!;
+    const before = { c: mem.graph.get(fri.c)!.node, o: mem.graph.get(fri.o)!.node };
 
-    // a rewrite: the edit must still change the memory
-    key = row(tests.c).key;
-    p = (await model.propose(key)) as Suggested;
-    const rewrite = model.proposalForm(key, p.plan)!.prefill;
-    expect(rewrite.split("\n")[0]).toBe(`# Editing the new text of [m:${tests.c}] ([m:${tests.o}] stays as it is), as the aux model suggested it.`);
-    expect(model.reviseProposal(key, p.plan, rewrite.replace("Run the tests with vitest and with bun test.", "Run the tests with vitest only."))).toEqual({ ok: false, fixable: true, message: `the text is the current text of [m:${tests.c}], so nothing would be rewritten` });
-    // the memories changed after the model read them: the suggestion is dropped, not fixed
-    mem.graph.sd("project").patchNode(tests.o, { text: "Run the tests with bun test, never vitest." });
-    expect(model.reviseProposal(key, p.plan, rewrite)).toEqual({ ok: false, message: "The memories changed after the model read them: the suggestion was dropped. Ask again." });
-    expect(mem.graph.get(tests.c)!.node.text).toBe("Run the tests with vitest only.");
+    // a retired memory comes back pinned and long-term, as it was
+    await r.run(`restore ${port.c}`);
+    expect(mem.graph.get(port.c)!.node).toMatchObject({ status: "active", pinned: true, layer: "long" });
 
-    // retiring has no text to edit
-    key = row(port.c).key;
-    p = (await model.propose(key)) as Suggested;
-    expect(model.proposalForm(key, p.plan)).toBeNull();
-    expect(model.reviseProposal(key, p.plan, "---\nThe API listens on port 9090.")).toEqual({ ok: false, message: "A suggestion to remove-current has no text to edit." });
-    expect(mem.graph.get(port.c)!.node.status).toBe("active");
+    // the merged rule was rewritten once more: restoring one of the first two undoes both steps
+    mem.graph.sd("project").patchNode(merged, { flags: ["rewrite-candidate"] });
+    mem.graph.commit("project");
+    answer(r, { "only for hotfixes": { decision: "rewrite", reason: "Clearer.", text: "On Fridays, deploy hotfixes only." } });
+    const again = (await mem.resolver.run())[0]!.result!;
+    expect([merged, again].map((id) => current(r, id))).toEqual([false, true]);
+    const text = await r.run(`restore ${fri.o}`);
+    expect(text).toContain(`Restored [m:${fri.o}] "Deploys never run on Fridays" (project); it is active again.`);
+    expect(text).toContain(`Back with it, as the same change had replaced them: [m:${fri.c}]`);
+    expect(text).toContain("Retired what had replaced it:");
+    expect([fri.c, fri.o, merged, again].map((id) => current(r, id))).toEqual([true, true, false, false]);
+    expect(mem.graph.get(fri.c)!.node).toMatchObject({ text: before.c.text, anchors: before.c.anchors, counters: before.c.counters });
+    expect(await r.run(`decisions ${fri.o}`)).toContain("undone: restored since");
+    expect(await r.run(`restore ${fri.o}`)).toContain("already active");
+    // the contradictions are back, but they were answered: nothing is asked or changed again
+    const calls = asked(r).length;
+    expect(mem.graph.contradictions(mem.graph.get(fri.c)!)).toHaveLength(1);
+    expect(await mem.resolver.run()).toEqual([]);
+    expect(asked(r)).toHaveLength(calls);
+    // restoring the replacement puts it back in force
+    await r.run(`restore ${merged}`);
+    expect([fri.c, fri.o, merged].map((id) => current(r, id))).toEqual([false, false, true]);
     await r.host.shutdown({ spawnWorker: false });
   });
 
-  it("edits a suggested rewrite of a flagged memory: its text and its paths", async () => {
+  it("changes nothing on an unusable answer, a memory that changed meanwhile, or an abort", async () => {
     const r = await rig();
     const mem = r.host.memory!;
     const id = idOf(await r.run('remember "Use the staging database for load tests." --scope project --path src/db/schema.ts'));
-    mem.graph.sd("project").patchNode(id, { flags: ["rewrite-candidate"] });
-    mem.graph.commit("project");
-    r.aux.on("review.resolve", () => ({ decision: "rewrite", reason: "Load tests need their own database.", text: "Run load tests against the loadtest database, never staging." }));
-    const model = new ReviewSession(r.host, mem);
-    const key = model.rows()[0]!.key;
-    // the memory's own edit form keeps a # line below --- as text too
-    expect(model.planEdit(key, "# a comment\npaths: src/db/schema.ts\n---\n# Load tests\nUse the loadtest database.")).toMatchObject({ ok: true, preview: ["New text", "  # Load tests", "  Use the loadtest database."] });
-
-    const p = (await model.propose(key)) as Suggested;
-    const form = model.proposalForm(key, p.plan)!;
-    expect(form.title).toBe(`Edit the model's suggestion for [m:${id}]`);
-    expect(form.prefill).toBe(
-      [
-        `# Editing the aux model's suggested rewrite of [m:${id}]: its paths and its text.`,
-        ...HELP,
-        "# repository paths or globs, comma-separated; a trailing / covers the subtree; empty: no paths",
-        "paths: src/db/schema.ts", // its paths as they are: the model suggested none
-        "---",
-        "Run load tests against the loadtest database, never staging.",
-      ].join("\n"),
-    );
-    const edit = (paths: string, text = "Run load tests against the loadtest database, never staging.") => form.prefill.replace("paths: src/db/schema.ts", `paths: ${paths}`).replace(/---\n[^]*$/, `---\n${text}`);
-    expect(model.reviseProposal(key, p.plan, edit("src/db/schema.ts, src/db/nowhere.ts"))).toEqual({ ok: false, fixable: true, message: "these paths do not exist here: src/db/nowhere.ts" });
-    expect(model.reviseProposal(key, p.plan, edit("src/db/schema.ts", "Use the staging database for load tests."))).toEqual({ ok: false, fixable: true, message: `it changes neither the text nor the paths of [m:${id}], so nothing would be rewritten` });
-    // an empty paths line takes them all away, and says so
-    expect((model.reviseProposal(key, p.plan, edit("")) as Suggested).preview).toContain("No paths: it applies everywhere in its store (instead of src/db/schema.ts)");
-    // new text and a subtree instead of the one file
-    const text = "Run load tests against the loadtest database (src/db/loadtest.ts), never staging.";
-    const revised = model.reviseProposal(key, p.plan, edit("src/db/", text)) as Suggested;
-    expect(revised).toMatchObject({
-      ok: true,
-      destructive: false,
-      confirm: `Your edit of the model's suggestion: rewrite [m:${id}]. Apply it?`,
-      preview: ["The model's reason: Load tests need their own database.", `New text of [m:${id}]`, `  ${text}`, "New paths: src/db/ (instead of src/db/schema.ts)", "Its flags (rewrite candidate) are cleared and it counts as verified"],
+    const flag = (flags: string[]) => {
+      mem.graph.sd("project").patchNode(id, { flags });
+      mem.graph.commit("project");
+    };
+    const once = async (reply: () => unknown, flags: string[]) => {
+      flag(flags);
+      r.aux.on("review.resolve", reply);
+      const n = asked(r).length;
+      expect(await mem.resolver.run()).toEqual([]);
+      expect(asked(r)).toHaveLength(n + 1);
+      expect(current(r, id)).toBe(true);
+    };
+    await once(() => ({ decision: "merge", reason: "x", text: "y" }), ["harm"]);
+    // a question without a usable answer is left for the next session, not repeated at every idle period
+    expect(await mem.resolver.run()).toEqual([]);
+    expect(asked(r)).toHaveLength(1);
+    await once(() => ({ decision: "rewrite", reason: "x" }), ["harm", "low-value"]);
+    await once(() => ({ decision: "rewrite", reason: "x", paths: ["src/db/schema.ts", "src/db/nowhere.ts"] }), ["low-value"]);
+    await once(() => {
+      throw new Error("timeout");
+    }, ["rewrite-candidate"]);
+    flag(["harm", "rewrite-candidate"]);
+    const stop = new AbortController();
+    r.aux.on("review.resolve", () => (stop.abort(), { decision: "retire", reason: "x" }));
+    expect(await mem.resolver.run({ signal: stop.signal })).toEqual([]);
+    expect(current(r, id)).toBe(true);
+    expect(mem.decisionLog.list()).toEqual([]);
+    // edited while the model was thinking: that answer was about another text, so the new one is asked about
+    r.aux.on("review.resolve", (task) => {
+      if (task.data[0]!.text.includes("on weekends")) return { decision: "unclear", reason: "x" };
+      mem.graph.sd("project").patchNode(id, { text: "Use the staging database for load tests on weekends." });
+      return { decision: "retire", reason: "x" };
     });
-    expect(model.proposalForm(key, revised.plan)!.prefill).toContain(`paths: src/db/\n---\n${text}`);
-    expect(mem.graph.get(id)!.node.text).toBe("Use the staging database for load tests."); // editing changed nothing
-    expect(model.applyProposal(key, revised.plan)).toEqual({ ok: true, message: `Applied the model's suggestion as you edited it. Updated [m:${id}]: text, anchors. Its flags are cleared.` });
-    const n = mem.graph.get(id)!;
-    expect(n.node.text).toBe(text);
-    expect(n.node.flags ?? []).not.toContain("rewrite-candidate");
-    expect(mem.paths.displayAnchors(n).filter((a) => a.anchor.status === "live").map((a) => a.at)).toEqual(["src/db/**"]);
-    expect(model.rows()).toEqual([]);
+    expect((await mem.resolver.run()).map((d) => d.decision)).toEqual(["unclear"]);
+    expect(mem.graph.get(id)!.node).toMatchObject({ status: "active", text: "Use the staging database for load tests on weekends." });
+    flag(["low-value", "harm", "rewrite-candidate"]);
+    r.aux.isAvailable = false;
+    const n = asked(r).length;
+    expect(await mem.resolver.run()).toEqual([]);
+    expect(asked(r)).toHaveLength(n);
+    await r.host.shutdown({ spawnWorker: false });
+  });
+
+  it("judges global memories without the repository, and never changes one because of a project's", async () => {
+    const r = await rig();
+    const mem = r.host.memory!;
+    const g = idOf(await r.run('remember "Prefer pnpm over npm." --scope global'));
+    r.now.t += 60_000;
+    const p = idOf(await r.run('remember "This repository installs with npm." --scope project'));
+    mem.graph.link(mem.graph.get(p)!, "contradicts", mem.graph.get(g)!);
+    const lone = idOf(await r.run('remember "Answer in English." --scope global'));
+    mem.graph.sd("global").patchNode(lone, { flags: ["rewrite-candidate"] });
+    mem.graph.commitAll("test");
+    answer(r, { "installs with npm": { decision: "keep-both", reason: "The project is an exception." }, "in English": { decision: "keep", reason: "Clear enough." } });
+    expect((await mem.resolver.run()).map((d) => d.decision)).toEqual(["keep-both", "keep"]);
+    const [mixed, alone] = asked(r);
+    expect((mixed!.schema.properties as Record<string, { enum?: string[] }>).decision!.enum).toEqual(["remove-current", "rewrite-current", "keep-both", "unclear"]);
+    expect(mixed!.tools).toBeUndefined();
+    expect(alone!.tools).toBe("none");
+    expect(mem.graph.contradictions(mem.graph.get(p)!)).toEqual([]);
+    await r.host.shutdown({ spawnWorker: false });
+  });
+
+  it("a purge takes the decisions about the memory out of the log", async () => {
+    const r = await rig();
+    const mem = r.host.memory!;
+    const { c, o } = await conflict(r, "The API listens on port 9090.", "The API listens on port 8080.");
+    answer(r, { "port 9090": { decision: "remove-current", reason: "The key hunter2 is only used on 8080." } });
+    await mem.resolver.run();
+    expect(readFileSync(join(r.home, "decisions.jsonl"), "utf8")).toContain("only used on 8080");
+    await r.run(`forget ${o} --purge`);
+    expect(readFileSync(join(r.home, "decisions.jsonl"), "utf8")).toBe("");
+    expect(await r.run(`decisions ${c}`)).toContain("No decisions about");
     await r.host.shutdown({ spawnWorker: false });
   });
 });
-
 describe("the host across sessions", () => {
   it("queues idle harvests at shutdown, picks them up in the next session, and searches earlier sessions", async () => {
     const r = await rig({ sessionId: "sess-one" });

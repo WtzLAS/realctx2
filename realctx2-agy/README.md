@@ -14,7 +14,7 @@ Antigravity manages its own context window, so this plugin runs in **memory-only
 - **Pre-edit safety gate** for `immediate`-urgency rules (`PreToolUse` hook)
 - **Just-in-time path-anchored rules & write/move tracking** (`PostToolUse` + `PostInvocation` hooks)
 - **Memory attribution, turn indexing, and idle maintenance** (`PostInvocation` + `Stop` hooks + session-end worker)
-- **Memory commands skill**: `/realctx2` (`status`, `doctor`, `search`, `inspect`, `review`, `remember`, `forget`, `ingest`, `maintain`, `rules`, `paths`, `export`, `share`, `compact`, `reverify`, `calibrate`, `policy`, `pin`, `unpin`, `urgency`, `restore`, `git`)
+- **Memory commands skill**: `/realctx2` (`status`, `doctor`, `search`, `inspect`, `decisions`, `remember`, `forget`, `ingest`, `maintain`, `rules`, `paths`, `export`, `share`, `compact`, `reverify`, `calibrate`, `policy`, `pin`, `unpin`, `urgency`, `restore`, `git`)
 
 ## Install
 

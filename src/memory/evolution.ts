@@ -844,7 +844,7 @@ export class Evolution {
   }
 
   // ───────────── one attempt
-  async attempt(scope: ScopeName, ctx: { round: number; used: Record<Operator, number>; recent: Attempt[]; propose?: boolean }, signal?: AbortSignal): Promise<Attempt | null> {
+  async attempt(scope: ScopeName, ctx: { round: number; used: Record<Operator, number>; recent: Attempt[] }, signal?: AbortSignal): Promise<Attempt | null> {
     const g = this.s.graph;
     const hyper = this.s.cfg.evolution.hyper;
     const cands = await this.candidatesAsync(scope, signal);
@@ -887,18 +887,13 @@ export class Evolution {
     action.candidate = Math.min(action.candidate, masks.candidates[action.operator] - 1);
     const Uhat = this.policy ? this.policy.predict(s, action) : 0;
     let result: { committed: boolean; vetoed?: boolean; detail: string };
-    if (ctx.propose) {
-      this.log.propose({ at: this.s.clock().toISOString(), scope, action, summary: this.summarize(action.operator, cands, action.candidate) });
-      result = { committed: false, detail: `${action.operator}: proposed for review` };
-    } else {
-      try {
-        if (action.operator === "abstract") result = await this.abstract(scope, cands.abstract[action.candidate]!, action, signal);
-        else if (action.operator === "refine") result = await this.refine(scope, cands.refine[action.candidate]!, action, signal);
-        else if (action.operator === "bridge") result = await this.bridge(scope, cands.bridge[action.candidate]!, action, signal);
-        else result = await this.reframe(scope, cands.reframe[action.candidate]!, action, signal);
-      } catch (e) {
-        result = { committed: false, detail: `${action.operator}: ${errMsg(e)}` };
-      }
+    try {
+      if (action.operator === "abstract") result = await this.abstract(scope, cands.abstract[action.candidate]!, action, signal);
+      else if (action.operator === "refine") result = await this.refine(scope, cands.refine[action.candidate]!, action, signal);
+      else if (action.operator === "bridge") result = await this.bridge(scope, cands.bridge[action.candidate]!, action, signal);
+      else result = await this.reframe(scope, cands.reframe[action.candidate]!, action, signal);
+    } catch (e) {
+      result = { committed: false, detail: `${action.operator}: ${errMsg(e)}` };
     }
     let U = NON_COMMIT_U;
     if (result.committed) {

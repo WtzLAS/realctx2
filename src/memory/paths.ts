@@ -298,6 +298,13 @@ export class PathTracker {
     });
   }
 
+  /** A memory's live anchors as the paths a person or model writes: a trailing / covers the subtree. */
+  liveSpecs(ref: ScopedNode): Array<{ spec: string; anchor: PathAnchor }> {
+    return this.displayAnchors(ref)
+      .filter((a) => a.at && a.anchor.status === "live")
+      .map((a) => ({ spec: a.anchor.kind === "subtree" ? a.at!.replace(/\/\*\*$/, "/") : a.at!, anchor: a.anchor }));
+  }
+
   // ───────────── moves and deletes seen in the session (§6.8.3)
   /**
    * Apply the effects of a shell command after it succeeded. A move or delete counts only when
@@ -634,7 +641,7 @@ export class PathTracker {
       const fresh = sd.getNode(node.id)!;
       if (fresh.anchors.some((a) => a.status === "live")) continue; // some anchors still live: kept
       if (fresh.origin === "instructions" && fresh.kind === "rule") {
-        // usually a missed move: flag for review, do not hide (§6.8.4)
+        // usually a missed move: flagged for the aux model to follow or retire, not hidden (§6.8.4)
         if (!fresh.flags?.includes("stale-rule")) sd.patchNode(node.id, { flags: [...(fresh.flags ?? []), "stale-rule"] });
         report.flagged.push(node.id);
       } else if (fresh.status === "active" && !fresh.pinned) {

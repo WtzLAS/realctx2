@@ -14,6 +14,7 @@ import { runSync } from "../util/git.ts";
 import { parseId } from "../util/ids.ts";
 import { hasSecrets } from "../util/secrets.ts";
 import { num, table } from "./args.ts";
+import { visibleDecisions } from "./decisions.ts";
 
 function pct(a: number, b: number): string {
   return b > 0 ? `${Math.round((a / b) * 100)}%` : "?";
@@ -78,8 +79,10 @@ export async function status(host: Host, io: CommandIO): Promise<void> {
     if (mem.lastIdle) lines.push(`Last idle maintenance: ${mem.lastIdle.embedded} embedded, ${mem.lastIdle.passes.length} pass(es)${mem.lastIdle.autoMemory ? `, auto-memory import: ${mem.lastIdle.autoMemory.items} item(s) from ${mem.lastIdle.autoMemory.files} file(s)` : ""}${mem.lastIdle.stopped ? ` (stopped: ${mem.lastIdle.stopped})` : ""}`);
     if (mem.auxChanges.length) lines.push(`⚠ Files changed during aux sessions: ${mem.auxChanges.flatMap((c) => c.files).slice(0, 8).join(", ")}`);
     if (mem.auxBlocked.length) lines.push(`Aux tool calls blocked by the guard: ${mem.auxBlocked.length} (last: ${mem.auxBlocked.at(-1)!.reason})`);
-    const review = mem.review.list().length;
-    if (review) lines.push(`Review queue: ${review} item(s) (/realctx2 review)`);
+    const weekAgo = mem.clock().getTime() - 7 * 86_400_000;
+    const decided = visibleDecisions(mem).filter((r) => Date.parse(r.at) >= weekAgo).length;
+    const waiting = mem.resolver.pending().length;
+    if (decided || waiting) lines.push(`Memory decisions by the aux model: ${decided} in the last 7 days, ${waiting} waiting for idle time (/realctx2 decisions)`);
   } else lines.push(`Memory: unavailable${host.memoryError ? ` (${host.memoryError})` : ""}`);
   const problems = [...host.problems, ...s.problems];
   if (problems.length) {
@@ -227,8 +230,6 @@ export function policy(host: Host, io: CommandIO): void {
   lines.push(`Operator mix: ${mix.join(" · ")}`);
   const actors = ["teacher", "mlp", "rules"].map((who) => `${who} ${recent.filter((a) => a.actor === who).length}`);
   lines.push(`Chosen by: ${actors.join(" · ")}`);
-  const proposals = mem.evoLog.proposals();
-  if (proposals.length) lines.push(`Proposals waiting (legacy): ${proposals.length} (/realctx2 review)`);
   io.print(lines.join("\n"));
 }
 

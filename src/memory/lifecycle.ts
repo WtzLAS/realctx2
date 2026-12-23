@@ -6,6 +6,7 @@ import type { MemoryNode, ScopedNode, ScopeName } from "../core/types.ts";
 import { createTimeSlicer } from "../util/async.ts";
 import { randomId8 } from "../util/ids.ts";
 import { daysBetween } from "../util/text.ts";
+import { DecisionLog } from "./decisions.ts";
 import type { MemoryGraph } from "./graph.ts";
 import type { MemoryServices } from "./services.ts";
 import { accessScore, foldPlan, importance, memoryWorth, retention, reviewWorthClass, strengthAt, THETA_DEMOTE, THETA_PROMOTE } from "./strength.ts";
@@ -29,6 +30,10 @@ export interface ForgetOutcome {
   ref?: ScopedNode;
   /** Other nodes removed with it (derived nodes whose only evidence it was). */
   cascade?: string[];
+  /** Restore: other memories that came back with it (a merge had replaced them too). */
+  restored?: ScopedNode[];
+  /** Restore: the memories that had replaced it, now retired. */
+  undone?: ScopedNode[];
   candidates?: Array<{ ref: ScopedNode; score: number }>;
   message?: string;
 }
@@ -46,7 +51,7 @@ export function reviveNode(graph: MemoryGraph, ref: ScopedNode, now: Date): bool
   // revivals of auto-forgotten nodes are counted, to notice over-forgetting (§11)
   if (node.statusReason?.startsWith("forgetting")) flags.add("revived");
   flags.delete("low-value");
-  sd.patchNode(node.id, { status: "active", statusReason: null, statusAt: now.toISOString(), flags: [...flags], ...(node.status === "archived" ? { layer: "short" as const } : {}) });
+  sd.patchNode(node.id, { status: "active", statusReason: null, statusAt: now.toISOString(), flags: [...flags], ...(node.status === "archived" && !node.pinned ? { layer: "short" as const } : {}) });
   graph.setEdgesActive({ scope, node: sd.getNode(node.id)! }, true);
   return true;
 }
@@ -255,7 +260,7 @@ export class Lifecycle {
       }
       if (short.length - gone.size <= cfg.caps.short) break;
     }
-    // Memory Worth low-value nodes: dormant and flagged for review (§6.7); long-term ones are only flagged
+    // Memory Worth low-value nodes go dormant; long-term ones are flagged, and the aux model decides (§6.7.1)
     for (const n of active) {
       if (gone.has(n.id) || reviewWorthClass(n) !== "low" || n.pinned) continue;
       const flags = [...new Set([...(n.flags ?? []), "low-value"])];
@@ -336,6 +341,7 @@ export class Lifecycle {
       return { status: "retired", ref: { scope, node: sd.getNode(node.id)! } };
     }
     const cascade = this.purgeOne(scope, node, reason, nowIso);
+    new DecisionLog(this.s.layout).drop([node.id, ...cascade]);
     g.commit(scope, "purge");
     return { status: "purged", ref, cascade };
   }
@@ -373,7 +379,37 @@ export class Lifecycle {
     return out;
   }
 
-  /** Reverse a retirement, or a purge that has not reached the session-end flush yet. */
+  /**
+   * Make a memory current again. What had replaced it (a rewrite, a merge, a newer fact) is retired,
+   * and everything else that one had replaced comes back too, so a whole merge is undone at once.
+   */
+  private reinstate(ref: ScopedNode, now: Date, out: { back: ScopedNode[]; retired: ScopedNode[] }, seen = new Set<string>()): void {
+    const g = this.s.graph;
+    const { scope, node } = ref;
+    if (seen.has(`${scope}:${node.id}`) || !g.writable(scope)) return;
+    seen.add(`${scope}:${node.id}`);
+    const replaced = (r: ScopedNode, direction: "in" | "out") => g.neighbors(r, { rels: ["supersedes"] }).flatMap((n) => (n.direction === direction ? [n.other] : []));
+    for (const next of replaced(ref, "in")) {
+      if (next.node.status !== "active" || !g.writable(next.scope)) continue;
+      // it was replaced itself meanwhile: that goes first
+      if (next.node.validTo) this.reinstate(next, now, out, seen);
+      g.sd(next.scope).patchNode(next.node.id, { status: "archived", statusReason: `retired: undone by restoring m:${node.id}`, statusAt: now.toISOString() });
+      g.setEdgesActive(next, false);
+      out.retired.push(next);
+      for (const sibling of replaced(next, "out")) {
+        const s = sibling.node;
+        // retired on its own account after it was replaced: that stands
+        if (s.validTo && !(s.status === "archived" && s.statusReason?.startsWith("retired"))) this.reinstate(sibling, now, out, seen);
+      }
+    }
+    if (node.status !== "active") reviveNode(g, ref, now);
+    g.sd(scope).patchNode(node.id, { validTo: null });
+    // restoring the replacement itself: what it replaces is history again
+    for (const old of replaced(ref, "out")) if (old.scope === scope && old.node.status === "active" && !old.node.validTo) g.sd(scope).patchNode(old.node.id, { validTo: now.toISOString() });
+    out.back.push(ref);
+  }
+
+  /** Reverse a retirement, a rewrite or a merge, or a purge that has not reached the session-end flush yet. */
   restore(rawId: string): ForgetOutcome {
     const g = this.s.graph;
     const ref = g.get(rawId, { includePurged: true });
@@ -389,10 +425,16 @@ export class Lifecycle {
       h.store.pendingPurge.delete(node.id);
       sd.patchNode(node.id, { status, statusReason: null, statusAt: now.toISOString() });
       if (status === "active") g.setEdgesActive({ scope, node: sd.getNode(node.id)! }, true);
-    } else if (node.status === "active") return { status: "already", ref };
-    else reviveNode(g, ref, now);
-    g.commit(scope, "restore");
-    g.syncIndex(scope);
-    return { status: "retired", ref: { scope, node: sd.getNode(node.id)! }, message: "restored" };
+    } else if (node.status === "active" && !node.validTo) return { status: "already", ref };
+    const done = { back: [] as ScopedNode[], retired: [] as ScopedNode[] };
+    if (node.status !== "purged") this.reinstate(ref, now, done);
+    for (const s of new Set([scope, ...done.back.map((r) => r.scope), ...done.retired.map((r) => r.scope)])) {
+      g.commit(s, "restore");
+      g.syncIndex(s);
+    }
+    this.s.paths.invalidate();
+    const fresh = (r: ScopedNode) => ({ scope: r.scope, node: g.getIn(r.scope, r.node.id)! });
+    const gone = new Set(done.retired.map((r) => r.node.id));
+    return { status: "retired", ref: fresh(ref), restored: done.back.filter((r) => r.node.id !== node.id && !gone.has(r.node.id)).map(fresh), undone: done.retired.map(fresh), message: "restored" };
   }
 }

@@ -5,7 +5,7 @@ import type { CommandDef, CommandIO } from "../core/types.ts";
 import { errMsg } from "../util/errors.ts";
 import { parseArgs } from "./args.ts";
 import * as memory from "./memory.ts";
-import * as reviews from "./review.ts";
+import { decisions } from "./decisions.ts";
 import * as status from "./status.ts";
 import * as store from "./store.ts";
 
@@ -46,7 +46,7 @@ export const SUBCOMMANDS: Record<string, Sub> = {
   tree: { usage: "tree [<t: id>]", help: "The message tree under a consolidation, or the whole session's", run: (h, io, r) => status.tree(h, io, parseArgs(r).positional[0]) },
   search: { usage: "search <query> [--history] [--project] [--project-root <dir>]", help: "Search memories and turns, with scores, layers, scopes and urgency", run: (h, io, r) => memory.search(h, io, parseArgs(r, ["project-root"])) },
   inspect: { usage: "inspect <id> [--project-root <dir>]", help: "Details of any ID", run: (h, io, r) => memory.inspect(h, io, parseArgs(r, ["project-root"])) },
-  review: { usage: "review [--low-value | --harm | --conflicts | --escalations | --stale-rules | --actor <id>] | review approve|dismiss <id>", help: "Review queue: browse pending items and their details; approve, dismiss, edit, pin or forget", valued: ["actor"], run: (h, io, r) => reviews.review(h, io, parseArgs(r, ["actor"])) },
+  decisions: { usage: "decisions [id]", help: "What the aux model decided about conflicting, flagged and outdated memories, why, and how to undo it", run: (h, io, r) => decisions(h, io, parseArgs(r)) },
   remember: { usage: "remember <text> [--scope global|project] [--project-root <dir>] [--merge-from <id,id,…>] [--kind …] [--severity …] [--urgency …] [--path …] [--command …]", help: "Add an explicit, pinned memory", valued: ["project-root", "merge-from", "scope", "kind", "severity", "urgency", "path", "command"], run: (h, io, r) => memory.rememberCmd(h, io, parseArgs(r, ["project-root", "merge-from", "scope", "kind", "severity", "urgency", "path", "command"])) },
   forget: { usage: "forget <id | query> [--purge] [--reason <text>]", help: "Retire a memory, or purge it with --purge. Acts at once.", valued: ["reason"], run: (h, io, r) => memory.forgetCmd(h, io, parseArgs(r, ["reason"])) },
   urgency: { usage: "urgency <id> <immediate | hint | caption | passive>", help: "Set a memory's urgency; the user's choice is final", run: (h, io, r) => memory.urgency(h, io, parseArgs(r)) },
@@ -58,7 +58,7 @@ export const SUBCOMMANDS: Record<string, Sub> = {
   export: { usage: "export [scope] <dir> | export agents [--dir <dir>]", help: "Write a readable markdown mirror, or regenerate AGENTS.md files from rules", valued: ["dir"], run: (h, io, r) => memory.exportCmd(h, io, parseArgs(r, ["dir"])) },
   ingest: { usage: "ingest [paths…] [--all] [--include local,rules,global] [--dry-run]", help: "Slice AGENTS.md / CLAUDE.md / rules files into path-anchored memories, then delete the files", valued: ["include"], long: true, run: (h, io, r) => memory.ingest(h, io, parseArgs(r, ["include"])) },
   rules: { usage: "rules [path] | rules edit <id>", help: "List the rules in force at a path; edit one rule", run: (h, io, r) => memory.rules(h, io, parseArgs(r)) },
-  restore: { usage: "restore <id>", help: "Restore a retired memory, or a purged one until the session-end flush", run: (h, io, r) => memory.restore(h, io, parseArgs(r)) },
+  restore: { usage: "restore <id>", help: "Restore a retired, rewritten or merged memory (what replaced it is retired), or a purged one until the session-end flush", run: (h, io, r) => memory.restore(h, io, parseArgs(r)) },
   paths: { usage: "paths [sync | show <path> | stale]", help: "Reconcile tracked paths; show a path's memories; list stale anchors", run: (h, io, r) => memory.paths(h, io, parseArgs(r)) },
   compact: { usage: "compact [scope]", help: "Compact a store now", run: (h, io, r) => store.compact(h, io, parseArgs(r)) },
   calibrate: { usage: "calibrate [model]", help: "Recalibrate similarity thresholds for an embedding model", long: true, run: (h, io, r) => memory.calibrate(h, io, parseArgs(r)) },
@@ -101,7 +101,7 @@ export async function runCommand(host: Host, line: string, io: CommandIO): Promi
 export function buildCommand(host: Host): CommandDef {
   return {
     name: "realctx2",
-    description: "Context and memory manager: status, search, review, ingest, forget, doctor…",
+    description: "Context and memory manager: status, search, decisions, ingest, forget, doctor…",
     handler: (args, io) => runCommand(host, args, io),
     completions(prefix: string): string[] {
       const p = prefix.trimStart();

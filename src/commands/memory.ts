@@ -132,10 +132,14 @@ export async function restore(host: Host, io: CommandIO, p: Parsed): Promise<voi
   if (!mem) return;
   const id = p.positional[0];
   if (!id) return io.print("Usage: /realctx2 restore <id>");
-  const out = mem.lifecycle.restore(id);
+  const out = mem.restore(id);
   if (out.status === "retired" && out.ref) {
-    flushNow(mem, out.ref.scope);
-    io.print(`Restored ${mid(out.ref.node)} "${out.ref.node.title}" (${scopeLabel(out.ref.scope)}); it is ${out.ref.node.status} again.`);
+    flushNow(mem);
+    const list = (refs: ScopedNode[]) => refs.map((r) => `${mid(r.node)} "${r.node.title}"`).join(", ");
+    const lines = [`Restored ${list([out.ref])} (${scopeLabel(out.ref.scope)}); it is ${out.ref.node.status} again.`];
+    if (out.restored?.length) lines.push(`Back with it, as the same change had replaced them: ${list(out.restored)}.`);
+    if (out.undone?.length) lines.push(`Retired what had replaced it: ${list(out.undone)}.`);
+    io.print(lines.join("\n"));
   } else if (out.status === "already") io.print(`${mid(out.ref!.node)} is already active.`);
   else io.print(out.message ?? "Nothing was restored.");
 }
@@ -179,32 +183,23 @@ export async function pin(host: Host, io: CommandIO, p: Parsed, value: boolean):
 }
 
 // ───────────── rules (§6.9.3)
-/** The live path anchors as the form shows them: a subtree ends in `/`. */
-/** A memory's live anchors as the paths the edit form shows (a trailing / covers the subtree). */
-export function formAnchors(mem: MemoryRuntime, ref: ScopedNode): Array<{ spec: string; anchor: PathAnchor }> {
-  return mem.paths
-    .displayAnchors(ref)
-    .filter((a) => a.at && a.anchor.status === "live")
-    .map((a) => ({ spec: a.anchor.kind === "subtree" ? a.at!.replace(/\/\*\*$/, "/") : a.at!, anchor: a.anchor }));
-}
 
-/** The edit form of a memory; `text` prefills the body (a suggested rewrite) instead of the current text. */
-export function memoryForm(mem: MemoryRuntime, ref: ScopedNode, opts: { text?: string; note?: string } = {}): string {
+/** The edit form of a memory. */
+function memoryForm(mem: MemoryRuntime, ref: ScopedNode): string {
   const n = ref.node;
   return [
     `# Editing ${mid(n)} (${scopeLabel(ref.scope)}). Lines above the --- line that start with # are ignored. Save to apply; empty the text to cancel.`,
-    ...(opts.note ? opts.note.split("\n").map((l) => `# ${l}`) : []),
     ...(n.kind === "rule" || n.severity ? [`severity: ${n.severity ?? "info"}`] : []),
     `# immediate | hint | caption | passive`,
     `urgency: ${n.urgency}`,
     `# repository paths or globs, comma-separated; a trailing / covers the subtree`,
-    `paths: ${formAnchors(mem, ref).map((a) => a.spec).join(", ")}`,
+    `paths: ${mem.paths.liveSpecs(ref).map((a) => a.spec).join(", ")}`,
     `# command patterns (globs over the command line), comma-separated`,
     `commands: ${(n.triggers?.commands ?? []).join(", ")}`,
     `# read | edit | command | commit | test`,
     `on: ${(n.triggers?.on ?? []).join(", ")}`,
     "---",
-    opts.text ?? n.text,
+    n.text,
   ].join("\n");
 }
 
@@ -289,7 +284,7 @@ export function planMemoryFields(mem: MemoryRuntime, ref: ScopedNode, form: Memo
   }
   // anchors: the listed paths replace the live `applies`/`about` anchors; unchanged ones are reused as they are
   const role = n.anchors[0]?.role ?? (n.kind === "rule" || n.kind === "procedure" || n.kind === "preference" ? "applies" : "about");
-  const shown = new Map(formAnchors(mem, ref).map((a) => [a.spec, a.anchor]));
+  const shown = new Map(mem.paths.liveSpecs(ref).map((a) => [a.spec, a.anchor]));
   const wanted: PathAnchor[] = [];
   const bad: string[] = [];
   for (const spec of form.paths) {
@@ -397,7 +392,7 @@ export async function paths(host: Host, io: CommandIO, p: Parsed): Promise<void>
     for (const m of r.moved.slice(0, 20)) lines.push(`  moved: ${m.from} → ${m.to}`);
     for (const d of r.deleted.slice(0, 20)) lines.push(`  deleted: ${d}`);
     if (r.dormant.length) lines.push(`  ${r.dormant.length} memor${r.dormant.length === 1 ? "y" : "ies"} made dormant (their only path is gone)`);
-    if (r.flagged.length) lines.push(`  ${r.flagged.length} rule(s) flagged for review (/realctx2 review --stale-rules)`);
+    if (r.flagged.length) lines.push(`  ${r.flagged.length} rule(s) lost their path: the aux model follows the code or retires them when idle, or now with /realctx2 maintain`);
     if (dropped) lines.push(`  ${dropped} stale anchor(s) older than 30 days dropped`);
     return io.print(lines.join("\n"));
   }
@@ -473,7 +468,7 @@ export async function ingest(host: Host, io: CommandIO, p: Parsed): Promise<void
   if (!res.stored.length && !res.deleted.length) return io.print(res.plan.problems.length ? `Nothing was ingested:\n${res.plan.problems.map((x) => `  - ${x}`).join("\n")}` : "No instruction files to ingest.");
   for (const scope of mem.graph.visible()) flushNow(mem, scope);
   const lines = [`Stored ${res.stored.length} item(s) as pinned memories${res.merged.length ? `, merged ${res.merged.length} learned memor${res.merged.length === 1 ? "y" : "ies"} into them` : ""}${res.retired.length ? `, retired ${res.retired.length} item(s) that are no longer in the files` : ""}.`];
-  if (res.conflicts.length) lines.push(`⚠ ${res.conflicts.length} learned memor${res.conflicts.length === 1 ? "y contradicts" : "ies contradict"} an instruction; the instruction wins in delivery until reviewed (/realctx2 review --conflicts).`);
+  if (res.conflicts.length) lines.push(`⚠ ${res.conflicts.length} learned memor${res.conflicts.length === 1 ? "y contradicts" : "ies contradict"} an instruction; the instruction wins in delivery until the aux model settles it (when idle, or now with /realctx2 maintain).`);
   if (res.deleted.length) lines.push(`Deleted ${res.deleted.length} file(s): ${res.deleted.join(", ")}${res.backupDir ? `\nBacked up first, as git history does not hold them as they were (untracked or uncommitted changes): ${res.backedUp.join(", ")} → ${res.backupDir}` : ""}`);
   if (res.changedMeanwhile.length) lines.push(`Kept ${res.changedMeanwhile.join(", ")}: changed while being ingested. Run /realctx2 ingest again to pick up the changes.`);
   if (res.plan.kept.length) lines.push(`Kept (not fully covered, imported, or generated): ${res.plan.kept.map((f) => f.display).join(", ")}`);
@@ -498,7 +493,7 @@ export async function reverify(host: Host, io: CommandIO, p: Parsed): Promise<vo
   }
   io.notify("Re-verifying memories against the code…", "info");
   const r = await mem.reverifier.run({ sessionEnding: true, maxFiles: all ? 200 : 20, signal: io.signal });
-  const lines = [`Checked ${r.files} file(s) in ${r.auxSessions} aux session(s): ${r.holdsModelFree.length + r.holds.length} hold, ${r.changed.length} updated, ${r.obsolete.length} retired as obsolete, ${r.unclear.length} unclear, ${r.review.length} sent to review.`];
+  const lines = [`Checked ${r.files} file(s) in ${r.auxSessions} aux session(s): ${r.holdsModelFree.length + r.holds.length} hold, ${r.changed.length} updated, ${r.obsolete.length} retired as obsolete, ${r.unclear.length} unclear.`];
   for (const c of r.changed.slice(0, 10)) lines.push(`  [m:${c.id}] → [m:${c.replacement}]`);
   if (r.waiting.length) lines.push(`  ${r.waiting.length} file(s) are still changing and will be checked later.`);
   for (const scope of mem.graph.visible()) flushNow(mem, scope);

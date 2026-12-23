@@ -105,7 +105,7 @@ export class PathDelivery {
     const cfg = this.s.cfg;
     const out = new Map<string, Considered>();
     const add = (c: Considered) => {
-      // a learned memory that contradicts an ingested instruction waits for review: the instruction wins (§6.9.2)
+      // until the conflict is settled, an ingested instruction wins over a learned memory that contradicts it (§6.9.2)
       if (c.ref.node.flags?.includes("conflicts-instruction")) return;
       const k = key(c.ref);
       const cur = out.get(k);

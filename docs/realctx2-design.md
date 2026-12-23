@@ -17,6 +17,7 @@ Owner: laserrks · Harnesses (v1): [pi](https://docs.pi.dev/latest/extensions) (
 **Changes in v0.7** (from the first implementation and runs against pi 1.5.2 and Claude Code 2.1.326; earlier changes are in Appendix A)
 
 - **Decisions without a decision model work in practice.** Emulated answers took 5–10 s against a 1.5 s timeout, so none arrived. `decision.emulate` now runs without thinking and has a timeout floor, and a commit point waits for it at most `janus.lateWaitMs`: Janus's answer and proactive cards that miss it apply at the next commit point (§5.2.1, §6.4.1, §9.1.4, §9.3.4).
+- **No review queue.** The aux model settles conflicts, flagged memories and re-verified rules on its own during idle time; `/realctx2 decisions` lists what it did and `/realctx2 restore` undoes it. `/realctx2 review` and `reverify.rules` are gone (§6.7.1, §6.8.6, §10).
 - **Janus waits longer by default.** `janus.timeoutMs` is 30 s (was 1.5 s) and `janus.lateWaitMs` 10 s (was 200 ms), so a slow answer is more often used at the commit point it was asked for instead of the next one (§5.2.1, §5.2.7, §5.7, §9.1.5, §9.4).
 - **A user message has one budget.** pi shows no Working row before the first turn starts, so the prompt left the editor and nothing moved while the decision, the scribe and the proactive gate ran one after another (about 18 s with emulated decisions). They now share one budget, `janus.timeoutMs` with a decision model and `janus.lateWaitMs` without; a scribe that misses it opens its intent at the next commit point, and the intent still governs the rounds since its user message. `turn_end` has one deadline as well, `janus.lateWaitMs`, for the late intent, Janus's answer, the scribe and the cards together. realctx2 shows pi's Working row while the hook waits (§4.2, §5.2.1).
 - **Decisions-compatible servers without every option.** A server that answers 400 or 422 naming `prompt_cache_key` or `input_json` gets the request again without it, and later requests leave it out: the cache key is dropped, and JSON evidence is sent as text. Before, every request failed and all decisions fell back to emulation (§9.1).
@@ -1050,6 +1051,7 @@ evidence in a project, rechecking sensitivity and retaining the source memories.
 ├── cache/turns/<projectKey>.sqlite  # turn index: BM25, vectors and encodings for t: and r: items (§5.6)
 ├── models/<modelKey>.json       # embedding-model calibration (§9.2.4)
 ├── sessions/<sessionId>/blobs/  # oversized tool outputs
+├── decisions.jsonl              # what the aux model decided about memories, by ID (§6.7.1)
 ├── queue/                       # model-dependent work left for the next session (§6.6.8)
 ├── backups/                     # instruction files and auto-memory notes removed by ingest (§6.9, §4.6.5)
 ├── claude-code/                 # settings backup for /realctx2 uninstall (§4.6.5)
@@ -1403,7 +1405,7 @@ stateDiagram-v2
 #### 6.5.5 Staleness and supersession
 
 - A fact may carry `validFrom` and `validTo`. Chains of `supersedes` edges end at the **chain head**, which is the current truth.
-- **Default retrieval returns only chain heads.** History is available on request (`history: true`, or the planner's `temporal` field).
+- **Default retrieval returns only chain heads.** History is available on request (`history: true`, or the planner's `temporal` field). Delivery by path, command and session start does the same: a superseded rule is no longer in force.
 - **`contradicts` pairs are delivered together**, with dates and scopes. The prompt section tells the agent to prefer the more recent fact from the more specific scope unless the evidence says otherwise.
 - **Palim's `as_of` and `supersedes` fields** flow through the write path, so updates found mid-session become supersession edges.
 - **Re-verification** (§6.8.6) checks memories against the code when their anchored files change, and supersedes or retires the ones that no longer hold.
@@ -1415,7 +1417,7 @@ stateDiagram-v2
 
 - **Triggers:** the agent's `forget` (§8.1), or the user's `/realctx2 forget <id | query> [--purge]`.
 - **No confirmation** (decided). Both act at once. The user's command prints what it removed.
-- **Retire** (the default) archives the memory with the reason, and it leaves retrieval. `/realctx2 restore` reverses it.
+- **Retire** (the default) archives the memory with the reason, and it leaves retrieval. `/realctx2 restore` reverses it, and rewrites and merges too (§6.7.1).
 - **Purge** (`purge: true` or `--purge`) is permanent:
   - **At once,** the node leaves retrieval, the derived index and the vector caches, and it is marked `purged` on this machine. Turn-index entries for its quoted evidence are dropped too.
   - **At the session-end flush,** the node's key and incident edges are deleted. Then redaction and a non-lagged shallow snapshot remove the text from current files (§7.10). Until that flush, `/realctx2 restore <id>` can still undo the purge.
@@ -1569,7 +1571,7 @@ Model calls must use the harness's own model access and login (decided). So main
 | Kind | Where it runs | When | Work |
 |---|---|---|---|
 | **Model-free** | A detached Node process: `realctx2-worker --project <key>` | At session end; on `/realctx2 maintain` | Path reconciliation, forgetting pass, strength folding, local flush, compaction, index rebuild, dropping turn-index rows and session logs whose session files are gone (only for sessions that have ended or started over a day ago, since a harness writes a session file only once there is something to save), embedding backlogs (the embedding endpoints are the user's own, not harness model access; §9.2.5) |
-| **Model-dependent** | Inside the session process: the pi extension, or the Claude Code plugin's MCP server | After 2 idle minutes (pi: `agent_settled` plus a timer; Claude Code: the server's idle timer); on `/realctx2 maintain` | Idle harvest, re-verification (§6.8.6), re-slicing changed imported files (§6.9.1), the auto-memory import (§4.6.5), conflict re-checks, fusion, EvoDisco attempts with semantic checks and the teacher, policy update |
+| **Model-dependent** | Inside the session process: the pi extension, or the Claude Code plugin's MCP server | After 2 idle minutes (pi: `agent_settled` plus a timer; Claude Code: the server's idle timer); on `/realctx2 maintain` | Idle harvest, re-verification (§6.8.6), settling conflicts and flagged memories (§6.7.1), re-slicing changed imported files (§6.9.1), the auto-memory import (§4.6.5), conflict re-checks, fusion, EvoDisco attempts with semantic checks and the teacher, policy update |
 
 - **Yielding to the user.** Model-dependent work runs in small steps and is aborted as soon as the user acts (pi `input`, Claude Code `UserPromptSubmit`). An aborted step is retried later.
 - **Leftover work.** Model-dependent work still pending at session end is written to `~/.pi/agents/realctx2/queue/`, and the next session in either harness picks it up during idle time.
@@ -1613,7 +1615,7 @@ Evidence = usedSuccess + usedFailure.
 |---|---|---|
 | Uncertain | evidence < 3 | No action, and never deprecate on thin data |
 | High-value | MW ≥ 0.6 and evidence ≥ 3 | Retrieval boost (via the 0.5 + MW factor) and a forgetting guard |
-| Low-value | MW ≤ 0.3 and evidence ≥ 5 | Make dormant and flag for `/realctx2 review` |
+| Low-value | MW ≤ 0.3 and evidence ≥ 5 | Short-term: dormant, and archived unless it is revived. Long-term: flagged for the aux model (§6.7.1) |
 | Mixed | Otherwise | Compute MW per intent depth and kind before acting, because task difficulty confounds MW |
 
 **Other signals**
@@ -1622,11 +1624,26 @@ Evidence = usedSuccess + usedFailure.
 |---|---|---|
 | Irrelevance | `ignoredRelevant / delivered` ≥ 0.5 over ≥ 6 deliveries | Mark the node as a *rewrite candidate* (Refine is preferred for it). The memory is relevant but unusable, which suggests a format problem. |
 | Dead weight | `delivered` ≥ 10 and `used` < 0.5 (non-rule memories only) | Exclude from proactive injection. Preventive rules (`kind === "rule"`) are exempt, because silently obeying a rule records `complied` rather than `acted_on`. |
-| Harm | `harm` ≥ 1.0 | Exclude from proactive injection immediately and flag for review |
+| Harm | `harm` ≥ 1.0 | Exclude from proactive injection immediately and flag it for the aux model (§6.7.1) |
 
-**Review settles the flags.** Approving a flagged memory in `/realctx2 review` keeps it (flags cleared, marked verified, woken if dormant); dismissing clears the flags without other changes. Either way the node records `reviewBaseline` (the counters at that moment), and the low-value, irrelevance and harm signals count only from there on. A reviewed memory is flagged again only on new evidence, not on the counts the user already judged. Dead weight and Memory Worth for retrieval still use the full counters.
+**A decision settles the flags** (§6.7.1). When the aux model keeps a flagged memory, or the user restores one, the node records `reviewBaseline` (the counters at that moment), and the low-value, irrelevance and harm signals count only from there on; `violationsBaseline` does the same for violations. A settled memory is flagged again only on new evidence. Dead weight and Memory Worth for retrieval still use the full counters.
 
 **irrelevanceRate**, used in the retrieval score (§6.4.3), is `1 − effectiveUsed / delivered` once `delivered` ≥ 3, and 0 before that. For `rule` memories, `effectiveUsed = used + complied` (counting applicable compliance, not `not_applicable`), so well-obeyed preventive rules aren't penalized.
+
+#### 6.7.1 Settling conflicts and flagged memories (ours)
+
+There is no review queue (decided). The aux model (`review.resolve`, read-only tools) decides, and its decision is applied at once: for every memory, including pinned, explicit and ingested ones. Undo is the safeguard, not confirmation.
+
+- **When.** In idle maintenance, after re-verification: at most 5 questions per idle period, 20 on `/realctx2 maintain`, one process at a time, within `budgets.dailyAuxTokens`. Only the open project's memories and global ones are settled; another project's need its own repository to be judged.
+- **What.** Pairs of current memories joined by `contradicts`, and active memories flagged `low-value`, `rewrite-candidate`, `harm`, `violated`, `stale-rule` or `conflicts-instruction`. `escalated` is only a mark, since the raised urgency already is the response. Dormant memories are left to expire.
+- **Decisions.** For a conflict: retire either memory, rewrite either, merge both, keep both (the contradiction goes), or `unclear`. For a flagged memory: keep, retire, rewrite its text and/or paths, or `unclear`. `unclear` changes nothing.
+- **Limits.** A conflict between a project memory and a global one may change only the project's side (§6.3.2 step 9). Global memories are judged without repository tools, because one project is no evidence about the others. An answer about a memory that changed meanwhile, a rewrite without new text, or a path that doesn't exist changes nothing.
+- **Everything can be undone.**
+  - A retired memory is archived with the reason.
+  - A rewrite or merge is a **new memory** that supersedes the old ones (§6.5.5). It keeps the higher standing of what it replaces (origin, pin, severity, urgency), their paths, triggers, evidence and relations. The old memories only get `validTo`.
+  - `/realctx2 restore <id>` on any of the old ones retires the replacement and brings back everything it had replaced, through later rewrites too. Restoring the replacement puts it back in force.
+- **No question is asked twice.** Each decision is logged with a hash of the texts and flags it was about, so an unclear or undone one isn't repeated until a text or the evidence changes. A question that got no usable answer is left for the next session.
+- **The log** is `~/.pi/agents/realctx2/decisions.jsonl`, shown by `/realctx2 decisions`. It also records what re-verification rewrote or retired (§6.8.6). It names memories by ID and never copies their text; a purge drops the records about the purged memory.
 
 ### 6.8 Path anchors and path tracking
 
@@ -1707,7 +1724,7 @@ When a path becomes `deleted` (recursively, for a directory):
 | Memory | Effect |
 |---|---|
 | All anchors stale; role `about` (facts about the path) | Dormant, with reason `path-deleted`. Revived if the path returns. |
-| All anchors stale; instruction-derived rule | Flagged for review, not hidden. This usually means a missed move, so `/realctx2 paths sync` or `/realctx2 rules edit` should fix the anchor (§6.9.3). |
+| All anchors stale; instruction-derived or pinned rule | Flagged `stale-rule`, not hidden. This usually means a missed move: the aux model looks for where the code went and moves the rule there, or retires it (§6.7.1). `/realctx2 paths sync` and `/realctx2 rules edit` fix the anchor by hand (§6.9.3). |
 | All anchors stale; other `applies` memory | Dormant, with reason `path-deleted` |
 | Some anchors still live | Kept. Stale anchors are dropped after 30 days. |
 
@@ -1767,14 +1784,14 @@ A memory anchored to a file can go stale when the file changes. v0.3 only flagge
   It returns one verdict per memory: `{ id, verdict: "holds" | "changed" | "obsolete" | "unclear", evidence: [{ path, lines, quote }], replacement?: { title, text } }`.
 - **Effects:**
 
-  | Verdict | Facts and procedures | Rules |
-  |---|---|---|
-  | `holds` | Update `seenBlob` and `verifiedAt`; the ⚠ flag goes away | Same |
-  | `changed` | Write the replacement through the write path. It supersedes the old memory (§6.5.5), whose history stays available. | Applied automatically only when the change is mechanical (a renamed path, command or symbol, backed by the evidence). Otherwise the suggested rewrite is queued for `/realctx2 review`. |
-  | `obsolete` | Retire the memory, with the evidence as the reason (reversible) | Queued for `/realctx2 review` |
-  | `unclear` | Keep the flag, and try again after the file next changes | Same |
+  | Verdict | Effect |
+  |---|---|
+  | `holds` | Update `seenBlob` and `verifiedAt`; the ⚠ flag goes away |
+  | `changed` | Write the replacement through the write path. It supersedes the old memory (§6.5.5), whose history stays available. |
+  | `obsolete` | Retire the memory, with the evidence as the reason |
+  | `unclear` | Keep the flag, and try again after the file next changes |
 
-  `reverify.rules` can make rule changes fully automatic (`"auto"`) or always reviewed (`"review"`). The default is `"auto-mechanical"`.
+  Rules are treated like any other memory (decided): no change waits for the user. The prompt says that code breaking a rule doesn't make the rule obsolete. Each change is logged (§6.7.1), and `/realctx2 restore` undoes it; a restored memory is checked again only after the file changes.
 - **Checks.** Replacements go through the semantic check (§6.6.7) before they commit. Quotes in the evidence are verified against the files.
 
 ### 6.9 Instruction files (AGENTS.md, CLAUDE.md)
@@ -1860,7 +1877,7 @@ Imported lines keep the imported file as their source. **Imported files are neve
    The scope's `sources` map keeps each file's hash and section-to-item mapping (§7.3), so re-ingesting a file that reappears can be matched against what is already there. A section whose hash matches is unchanged and isn't sliced again, even if the user retired some of its items since: retiring a rule is a decision about the rule, and re-ingesting the same text doesn't undo it.
 5. **Reconcile with existing memory.**
    - A learned memory that duplicates an item is merged into the item, keeping its provenance and use counters.
-   - A learned memory that contradicts an item is flagged. The instruction wins in delivery until the user reviews it.
+   - A learned memory that contradicts an item is flagged. The instruction wins in delivery until the aux model settles the conflict (§6.7.1).
 6. **Preview and confirm** (`ctx.ui`). The preview shows:
    - the items, by file and section, with severity, urgency, anchors and coverage percentage;
    - **the list of files that will be deleted**.
@@ -1974,9 +1991,9 @@ A memory that keeps being broken is pushed harder (decided).
   - every rule shown in the closed intent, as before;
   - `caption` and `passive` rules that weren't shown, but whose anchors or command patterns match what the agent did in the intent (paths edited, commands run). This catches violations even when nothing was pushed. At most `urgency.maxUnshownChecks` such rules are checked per intent (default 10), the most specific matches first.
 - **Counting.** Each check adds P(violated) to a monotonic per-level `LoroCounter` (`violations_passive`, `violations_caption`, `violations_hint`, `violations_immediate`; §7.3). Counters are never decremented or "reset", because subtracting from a PN-counter on concurrent escalations would produce negative counts; changing urgency simply switches which level's counter is tracked (or updates a `violationsBaseline` if a user override lowers urgency to a previously visited level).
-- **Moving up.** When the current level's violation count reaches `urgency.escalateAfter` (default 2), urgency rises one level: `passive` → `caption` → `hint` → `immediate`. `immediate` still needs a trigger. The change sets `urgencyBy: "escalation"` and appears in `/realctx2 review --escalations`.
+- **Moving up.** When the current level's violation count reaches `urgency.escalateAfter` (default 2), urgency rises one level: `passive` → `caption` → `hint` → `immediate`. `immediate` still needs a trigger. The change sets `urgencyBy: "escalation"` and marks the memory `escalated`.
 - **Exceptions:**
-  - urgency set by the user is never escalated; its violations are listed for review instead;
+  - urgency set by the user is never escalated; a memory still broken there is flagged `violated` for the aux model instead (§6.7.1);
   - only rules and procedures escalate, since facts can't be broken.
 - **Moving down** happens only through an override (decided): `/realctx2 urgency`, `/realctx2 rules edit`, or `remember` with `urgency` when it merges into the memory.
 - **Still broken at `immediate`:** after two more violations, the rule is flagged as a rewrite candidate (§6.7), since it is probably unclear.
@@ -2481,7 +2498,7 @@ Each role has its own thinking level, using pi's levels: `off`, `minimal`, `low`
 | `evo.operator` | Abstract / Refine / Bridge | read-only | Nodes or relation | Medium | medium | 6 | 240 s |
 | `ingest.slicer` | Per instruction file or group of sections | read-only | Items JSON with quotes, anchors, severity and triggers | Strong | high | 12 | 600 s |
 | `reverify` | Per changed file whose memories need more than the model-free check (§6.8.6) | read-only | Verdict JSON per memory | Medium | medium | 10 | 360 s |
-| `review.resolve` | When the user asks it about a conflict or a flagged memory on the review screen (§10) | read-only | Decision JSON: for a conflict, retire or rewrite either memory, or merge them, with the new text; for a flagged memory, keep, retire or rewrite it (new text and/or paths) | Medium | medium | 6 | 240 s |
+| `review.resolve` | Per conflict or flagged memory, in idle time (§6.7.1) | read-only (none for global memories) | Decision JSON: for a conflict, retire or rewrite either memory, merge or keep both; for a flagged memory, keep, retire or rewrite it (new text and/or paths); or `unclear` | Medium | medium | 6 | 240 s |
 | `decision.emulate` | Only without a decision model (§9.1.4) | none | Probabilities JSON | Small | off | 1 | The call site's timeout, at least `emulateTimeoutMs` (40 s) |
 
 - Every value is adjustable per role and per harness (`providers.aux.<harness>.roles.<role>`, §9.4).
@@ -2559,7 +2576,7 @@ The global configuration lives in `~/.pi/agents/realctx2/config.json`. Model ids
   "evolution": { "policy": "teacher", "attemptsPerPass": 8, "teacher": true,
                  "hyper": { "alpha": 1.0, "beta": 0.1, "gamma": 1.0, "delta": 0.5, "eta": 0.1, "K": 16, "N": 8 } },
   "urgency": { "gate": "auto", "escalateAfter": 2, "maxUnshownChecks": 10 },
-  "reverify": { "enabled": true, "maxPerDay": null, "countsTowardBudget": false, "rules": "auto-mechanical",
+  "reverify": { "enabled": true, "maxPerDay": null, "countsTowardBudget": false,
                 "settleMinutes": 10 },
   "paths": {
     "deliver": true, "perResultTokens": 600, "perTurnTokens": 1500,
@@ -2636,7 +2653,7 @@ Assume a 2-hour coding session with about 80 model steps, 10 intents and 2 Palim
 | `/realctx2 tree [<t: id>]` | Shows the message tree under a consolidation, or the whole session's |
 | `/realctx2 search <query> [--project-root <dir>]` | Searches memories and turns, with scores, layers, scopes and urgency |
 | `/realctx2 inspect <id> [--project-root <dir>]` | Shows the details of any ID (like `inspect`) |
-| `/realctx2 review [--low-value \| --harm \| --conflicts \| --escalations \| --stale-rules \| --actor <id>]` / `review approve\|dismiss <id>` | Review queue: queued re-verification changes, contradictions, flagged memories and outstanding legacy proposals. In pi it is a screen: ↑↓ cycles through the items, Enter opens an item's details (←→ steps through them), and each action (approve, dismiss, edit, pin, forget) runs only after a second, separate keypress that confirms exactly what will happen. An edit opens the editor, then confirms the planned changes (in its form, `#` lines above `---` are comments; below it they are text). On a conflict, `m` (ask model) lets the aux model (`review.resolve`, read-only tools) decide: retire the listed memory or the other one, rewrite either so they no longer conflict, or merge both into the listed memory with edits (it takes over the other's paths; the other is retired). The screen waits for the answer (Esc stops it), then shows the decision, its reason and any new text, and applies it only on a second keypress; a suggestion for memories that changed meanwhile is refused. On a flagged memory (low value, rewrite candidate, harm, escalated, violated, stale rule, conflicts with an instruction), `m` asks the same role to keep it (flags cleared), retire it, or rewrite its text and/or paths (a stale rule can follow its code to a new file; every plain path must exist); the prompt explains what each of its flags means. A suggested rewrite or merge can be edited before it is applied: `e` at its question opens the editor on its text (and, for a flagged memory, its paths); the edit is checked like the model's answer (an edit that cannot be used reopens the editor with the reason on top; closing without saving keeps the suggestion) and is asked about again. The model is not asked again. Queued re-verification items and strategy proposals have no `m`: the first already are the aux model's verdict against the code, the second are not applied from here. Elsewhere it prints the list. |
+| `/realctx2 decisions [id]` | Lists what the aux model decided about conflicting, flagged and outdated memories: the reason, the text before and after, and the command that undoes it (§6.7.1). Read-only. |
 | `/realctx2 remember <text> [--project-root <dir>] [--merge-from <id,id,…>]` | Adds an explicit, pinned memory |
 | `/realctx2 forget <id \| query> [--purge]` | Retires a memory, or purges it with `--purge`. Acts at once and prints what it removed (§6.5.6). |
 | `/realctx2 urgency <id> <immediate \| hint \| caption \| passive>` | Sets a memory's urgency; the user's choice is final (§6.10.1) |
@@ -2647,7 +2664,7 @@ Assume a 2-hour coding session with about 80 model steps, 10 intents and 2 Palim
 | `/realctx2 export [scope] <dir>` | Writes a readable markdown mirror, one page per node |
 | `/realctx2 ingest [paths…] [--all] [--include …] [--dry-run]` | Slices AGENTS.md / CLAUDE.md / rules files into path-anchored memories, then deletes the files (§6.9.2) |
 | `/realctx2 rules [path]` / `rules edit <id>` | Lists the rules in force at a path; edits one rule (§6.9.3) |
-| `/realctx2 restore <id>` | Restores a retired memory, or a purged one until the session-end flush redacts it (§6.5.6) |
+| `/realctx2 restore <id>` | Restores a retired, rewritten or merged memory, and retires what had replaced it (§6.7.1); or a purged one until the session-end flush redacts it (§6.5.6) |
 | `/realctx2 export agents [--dir <dir>]` | Regenerates AGENTS.md files from rules for tools or people without realctx2; realctx2 ignores what it generates (§6.9.4) |
 | `/realctx2 paths [sync \| show <path> \| stale]` | Reconciles tracked paths now; shows a path's memories; lists stale anchors |
 | `/realctx2 compact [scope]` | Compacts a store now (§7.7) |
@@ -2675,12 +2692,12 @@ Assume a 2-hour coding session with about 80 model steps, 10 intents and 2 Palim
 | A context edit breaks the provider's message rules | Projection validator (§4.3) | Drop the batch, log it, retry at the next commit point with a different anchor |
 | Cache thrash | Rate of cache writes in telemetry | Batched commits, the Δ_min threshold, the Precip skip rule, appending instead of editing |
 | A single huge tool output | Oversize guard | Archive to a blob and page through `recall` (§5.4.6) |
-| Memory poisoning through the repo | Unknown actors; review queue | Trust gating, data-only rendering, sanitizing, `ignoreActors`, review |
+| Memory poisoning through the repo | Unknown actors; the decision log | Trust gating, data-only rendering, sanitizing, `ignoreActors`, `/realctx2 decisions` |
 | Leaked secrets | Scan on write and merge | Redaction and retained sensitivity |
 | Store growth | Update-file count and size; snapshot age | Compaction with lagged shallow snapshots (§7.7); folding strength events (§7.3) |
 | Updates stranded by a long-lived branch | `importBatch` can't apply them | Recovery from git history; otherwise the `stranded/` folder and a `doctor` warning (§7.9) |
 | PeerID reused across diverged states | Lease check against recorded frontiers | Fresh PeerID whenever the check fails (§7.8) |
-| Missed or wrong move detection | Anchors go stale; the agent touches a path with no cards; rule flagged for review | Reconciliation on the next session; `/realctx2 paths sync`; rules are flagged for review rather than hidden (§6.8.4) |
+| Missed or wrong move detection | Anchors go stale; the agent touches a path with no cards; rule flagged `stale-rule` | Reconciliation on the next session; `/realctx2 paths sync`; a flagged rule stays visible until the aux model moves or retires it (§6.7.1) |
 | Ingest drops or distorts an instruction | Coverage check; quote check; optional decision-model check | Re-prompt for uncovered lines. Preview and confirmation before anything is deleted. Git history keeps files committed as they are; untracked files and files with uncommitted changes are backed up first; a file edited after slicing is kept. Re-ingest from history or backup if needed. |
 | An instruction file reappears | `status`, `doctor`, Claude Code's `InstructionsLoaded` | Ignored for loading; re-ingest on request (§6.9.4) |
 | Legacy Git LFS pointer | Incomplete migration | Leave files in place for manual pull |
@@ -2698,7 +2715,7 @@ Assume a 2-hour coding session with about 80 model steps, 10 intents and 2 Palim
 | Aux recursion | Async-context flag (pi); `REALCTX2_CHILD=1` (Claude Code) | Aux sessions can't start aux sessions, and the tools that would are withheld (§9.3.2) |
 | A tool name clashes with another extension's | Checks at registration and at `session_start` | realctx2 skips its own tool and reports an error; `tools.names` renames it (§8.1.3) |
 | Two machines create the same memory ID | Loro import events show one node replacing another | The overwritten node gets a fresh ID and an alias (§8.1.2) |
-| Re-verification gets it wrong | Semantic check; attribution later reports `contradicted` | Superseded memories stay available with `history: true`; retirements can be restored; rule changes beyond mechanical ones go to review (§6.8.6) |
+| Re-verification gets it wrong | Semantic check; attribution later reports `contradicted` | Superseded memories stay available with `history: true`; `/realctx2 decisions` lists every change and `/realctx2 restore` undoes it (§6.7.1) |
 | Concurrent writes to one field | — | Loro's last-writer-wins in Lamport order. Which fact is current is decided by `validFrom` and supersession edges, not by write order. |
 | A client runs an older realctx2 | `meta.minWriter` and `meta.schema` checks | The older client opens the local store read-only; `doctor` explains (§7.13) |
 | Concurrent workers on one scope | Lock file | The second worker exits. Each process writes its own update files, and local flushes and compactions hold the lock. |
@@ -2797,7 +2814,7 @@ Replay recorded pi sessions, with tool results played back from logs, with realc
 | **M6: use and lifecycle** | Attribution (including rule compliance and escalation), use counters, Memory Worth, strength, layers, forgetting tiers, supersession, retire and purge | Attribution agrees with human labels on ≥ 80% of 200 sampled deliveries |
 | **M7: thorough search** | QEMem planner, constructor and refinement; `search` over earlier sessions started with realctx2 | Thorough beats quick on a LoCoMo/LongMemEval subset; refinement triggers on 5–25% of queries |
 | **M8: evolution** | Operators, semantic checks, rule schedule, decision-model teacher (v1 default) and `(s, a, U)` logging; opt-in MLP policy (`evolution.policy: "mlp"`) with centered `E − Ē` updates and randomized A/B graduation; idle-time scheduling | Teacher + semantic checks improve mean U without raising staleness errors; offline replay validates opt-in MLP |
-| **M9: hardening** | Review UX, `export agents`, optional hooks, performance | — |
+| **M9: hardening** | Decision log, `export agents`, optional hooks, performance | — |
 
 ---
 
@@ -2805,7 +2822,7 @@ Replay recorded pi sessions, with tool results played back from logs, with realc
 
 ### 14.1 Decided (2026-11-20)
 
-Rows 1–12 answer the v0.2 questions (row 11 was merged into row 10), rows 13–16 the v0.3 questions, rows 17–25 settle the v0.4 requirements, rows 26–34 come from the v0.5 review, rows 35–42 come from the v0.6 review, and rows 43–44 come from the first implementation (v0.7).
+Rows 1–12 answer the v0.2 questions (row 11 was merged into row 10), rows 13–16 the v0.3 questions, rows 17–25 settle the v0.4 requirements, rows 26–34 come from the v0.5 review, rows 35–42 come from the v0.6 review, rows 43–44 come from the first implementation (v0.7), and row 45 replaced its review queue.
 
 | # | Question | Decision | Where |
 |---|---|---|---|
@@ -2849,6 +2866,7 @@ Rows 1–12 answer the v0.2 questions (row 11 was merged into row 10), rows 13�
 | 42 | EvoDisco v1 default & rule trust | Ship `evolution.policy: "teacher"` by default (MLP opt-in, with centered `E − Ē` and randomized A/B graduation); drop historical git-blob check for "Project rules" so shallow clones and rule edits work, and auto-sync Claude Code `claudeMdExcludes` on `SessionStart` | §4.6.2, §6.6.6, §7.12 |
 | 43 | Initial layer of an unpinned `remember` | SML (v₀ = 0.8); promoted to LML by the rules of §6.5.2. Pinned memories still start in LML. | §6.3 |
 | 44 | Thinking for `decision.emulate` | Off by default; adjustable per role | §9.1.4, §9.3.4 |
+| 45 | Who settles conflicts and flagged memories | The aux model alone, at once, for every memory including the user's own rules; no review queue. `/realctx2 restore` is the safeguard, so every change must be undoable (2026-12-23) | §6.7.1, §6.8.6 |
 
 ### 14.2 Still open
 
