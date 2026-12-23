@@ -174,7 +174,7 @@ describe("config", () => {
     expect(effectiveMaxWindow(capped, 32000)).toBe(32000);
     // Built-in catalog lookup resolves real provider model metadata (including pi 1.6.0 GPT-6.2 models).
     expect(catalogContextWindow("claude-opus-4-6", "anthropic")).toBe(1000000);
-    expect(catalogContextWindow("claude-sonnet-4-5", "anthropic")).toBe(200000);
+    expect(catalogContextWindow("claude-haiku-4-5", "anthropic")).toBe(200000);
     expect(catalogContextWindow("anthropic/claude-opus-4-6")).toBe(1000000);
     expect(catalogContextWindow("gpt-6.2-sol", "openai")).toBe(272000);
     expect(catalogContextWindow("gpt-6.2-sol", "azure")).toBe(1050000);

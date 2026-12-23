@@ -24,7 +24,7 @@
     "prepare": "node scripts/prepare.mjs"
   },
   "dependencies": {
-    "loro-crdt": "^1.20.0",
+    "loro-crdt": "^1.21.2",
     "picomatch": "^4.0.7"
   },
   "peerDependencies": {
@@ -40,10 +40,10 @@
     "@earendil-works/pi-tui": { "optional": true }
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
     "@types/node": "^26.6.12",
     "@types/picomatch": "^4.0.3",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   }
 }
