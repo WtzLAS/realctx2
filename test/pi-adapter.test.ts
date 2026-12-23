@@ -8,7 +8,7 @@ import { applyEditsToMessages, DECISION_PROVIDER, interruptWatch, isInterruptKey
 import { CustomMessageComponent, initTheme } from "@earendil-works/pi-coding-agent";
 import { guidanceRenderer, parseGuidance } from "../src/adapters/pi/guidance-renderer.ts";
 import { IntentList, intentList } from "../src/adapters/pi/intent-list.ts";
-import { toolRenderers } from "../src/adapters/pi/tool-renderers.ts";
+import { pastCallRenderers, toolRenderers } from "../src/adapters/pi/tool-renderers.ts";
 import { renderDriftReminder, renderEmptyReminder, renderGuidance, renderLateCards, renderReminder } from "../src/context/render.ts";
 import { SessionState } from "../src/context/state.ts";
 import type { Intent } from "../src/core/types.ts";
@@ -865,6 +865,25 @@ describe("pressure, compaction and name conflicts in pi", () => {
     list.invalidate();
     expect(list.render(80)[0]).toContain("\x1b[32mShip the login fix");
   });
+
+  it("draws past calls before its tools are registered, as pi does on /resume and /reload, and leaves other extensions' tools alone", async () => {
+    const r = await piRig({ cwd: repo(), config: { tools: { names: { search: "memory_search" } } } });
+    const renderers = (name: string) => r.session.extensionRunner.resolveToolRenderers(name, () => r.session.getToolDefinition(name));
+    const row = (name: string, args: unknown) => renderers(name)?.renderCall?.(args as never, plain, {} as never).render(80);
+    const early: unknown[] = [];
+    await r.session.reload({
+      beforeSessionStart: () => {
+        early.push(r.session.getToolDefinition("intent"), row("intent", { action: "close" }), row("memory_search", { query: "auth" }), renderers("search"));
+      },
+    });
+    expect(early).toEqual([undefined, ["realctx2 intent  close"], ["realctx2 memory_search  auth"], undefined]);
+    const theirs = {};
+    expect(r.session.extensionRunner.resolveToolRenderers("intent", () => theirs)).toBe(theirs);
+    // pi does not catch errors here, so unusable settings must not reach it
+    expect(pastCallRenderers(() => { throw new Error("unusable settings"); })("intent", () => undefined)).toBeUndefined();
+    expect(r.errors).toEqual([]);
+    await r.shutdown();
+  }, 60_000);
 
   it("keeps the background of pi's box on cut lines", () => {
     initTheme("dark");

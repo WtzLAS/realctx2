@@ -1,5 +1,5 @@
 /**
- * realctx2 as a pi extension (§4.1, §4.2). The factory registers handlers and the command only;
+ * realctx2 as a pi extension (§4.1, §4.2). The factory registers handlers, renderers and the command only;
  * stores, providers and timers start in `session_start` and stop in an idempotent
  * `session_shutdown`. Every handler fails open: an error in realctx2 never blocks the agent.
  */
@@ -16,12 +16,13 @@ import { SUBCOMMANDS } from "../../commands/index.ts";
 import type { PendingDelivery } from "../../context/engine.ts";
 import { GUIDANCE_TYPE } from "../../context/render.ts";
 import type { PathEvent } from "../../memory/delivery.ts";
-import { PROMPT_SECTION_ID, RULES_SECTION_ID, type ToolKey } from "../../tools/index.ts";
+import { PROMPT_SECTION_ID, RULES_SECTION_ID, type ToolKey, toolNames } from "../../tools/index.ts";
 import { errMsg } from "../../util/errors.ts";
 import { pathEventOf, resultPathEventOf } from "../pathevents.ts";
 import { loadAnySession } from "../sessions.ts";
 import { type Draft, PiAdapter, STATUS_KEY } from "./adapter.ts";
 import { guidanceRenderer } from "./guidance-renderer.ts";
+import { pastCallRenderers } from "./tool-renderers.ts";
 
 export const DECISION_PROVIDER = "realctx2-decision";
 /** pi's Working row while a user message waits for Janus in `before_agent_start`. */
@@ -856,7 +857,8 @@ class PiExtension {
       }),
     );
     pi.on("session_shutdown", this.safe("session_shutdown", (e) => this.onShutdown(e)));
-    // guidance messages are shown like realctx2's tools; older pi versions without the API keep the default box
+    // tools and guidance messages are drawn for people; older pi versions without these APIs keep their plain boxes
+    if (typeof pi.registerToolRenderer === "function") pi.registerToolRenderer(pastCallRenderers(() => toolNames(loadGlobalConfig(new Layout()))));
     if (typeof pi.registerMessageRenderer === "function") pi.registerMessageRenderer(GUIDANCE_TYPE, guidanceRenderer());
 
     pi.registerCommand("realctx2", {

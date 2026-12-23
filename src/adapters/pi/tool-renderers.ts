@@ -8,7 +8,7 @@
  */
 import { homedir } from "node:os";
 import { basename, sep } from "node:path";
-import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ToolDefinition, ToolRendererResolver } from "@earendil-works/pi-coding-agent";
 import { type Block, clean, cleanLines, expandHint, type RenderContext, type Row, Rows, type Theme } from "./rows.ts";
 
 type Dict = Record<string, unknown>;
@@ -436,5 +436,24 @@ export function toolRenderers(key: string, displayName?: string): Pick<ToolDefin
       const rows = RESULTS[key]?.({ d, lines }, v);
       return draw(rows ?? [lines.length ? passage(lines, v) : v.muted("Done")], context);
     },
+  };
+}
+
+/**
+ * Registered with `pi.registerToolRenderer(…)`. After /resume and /reload pi draws the chat before
+ * `session_start` has registered the tools, and a row keeps the renderers it was created with. So calls
+ * of tools that nothing else draws are matched by name. pi does not catch errors here.
+ */
+export function pastCallRenderers(names: () => Record<string, string>): ToolRendererResolver {
+  let own: Map<string, ReturnType<typeof toolRenderers>> | undefined;
+  return (toolName, next) => {
+    const drawn = next();
+    if (drawn) return drawn;
+    try {
+      own ??= new Map(Object.entries(names()).map(([key, name]) => [name, toolRenderers(key, name)]));
+    } catch {
+      own = new Map(); // unusable settings: pi's plain rows
+    }
+    return own.get(toolName);
   };
 }
