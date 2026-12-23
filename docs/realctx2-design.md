@@ -2248,6 +2248,7 @@ In pi's TUI, realctx2 draws its own calls and results for the person reading alo
 - **Source.** Rows use `details` where it has the content, and otherwise parse the text the tools print. `test/tools.test.ts` draws real results, so a change to that text that breaks the rows fails there.
 - **Untrusted text** (queries, labels, memory text) loses its terminal control sequences before it is drawn (`src/adapters/pi/rows.ts`).
 - **HTML export.** `/export` uses the same functions for tools; guidance messages appear there as plain text. `pi --export` does not run extensions, so it shows the plain arguments and text.
+- **Intent list.** The open intents stand right above pi's footer, one per row (`src/adapters/pi/intent-list.ts`, a widget below the editor): the enclosing goals (`•`), outermost first, the current intent (`→`), then what waits for its turn (`□`), next first. Each is indented below the goal it serves, and a long label is cut rather than wrapped. Past 8 rows, which takes a raised `janus.maxDepth`, the list keeps the current intent, the goals nearest to it and what comes next, and points to `/realctx2 stack`. RPC clients get the same rows as plain text.
 
 ### 8.2 System-prompt section
 
@@ -2683,7 +2684,7 @@ Assume a 2-hour coding session with about 80 model steps, 10 intents and 2 Palim
 | `/realctx2 uninstall` | Restores the Claude Code settings realctx2 changed (§4.6.5). Memory stores are left in place. |
 
 - **Command names.** In Claude Code, the commands are skills named `/realctx2:<command>`, for example `/realctx2:ingest`.
-- **Status line:** `ctx.ui.setStatus("realctx2", "ctx 61% · 3 intents: Reproduce the login bug → Fix login · 2 cards")` in pi.
+- **Status line:** `ctx.ui.setStatus("realctx2", "ctx 61% · 2 cards")` in pi. The open intents have a list of their own above the footer (§8.1.4), because pi puts the statuses of all extensions on one line.
 - **Telemetry** is local JSONL with no content by default:
   - per call: call site, latency, tokens, cost, outcome;
   - per step: request tokens, cache read and write tokens (from pi `usage` entries), consolidations;

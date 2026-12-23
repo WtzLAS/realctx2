@@ -7,12 +7,13 @@ import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-wor
 import { catalogContextWindow } from "../../core/catalog.ts";
 import { type Config, effectiveMaxWindow } from "../../core/config.ts";
 import type { Telemetry } from "../../core/telemetry.ts";
-import type { AuxRole, AuxSessionRunner, CommandDef, CommitBatch, ContextEdit, EntryView, HarnessAdapter, ModelPricing, SessionRecord, ToolDef } from "../../core/types.ts";
+import type { AuxRole, AuxSessionRunner, CommandDef, CommitBatch, ContextEdit, EntryView, HarnessAdapter, Intent, ModelPricing, SessionRecord, ToolDef } from "../../core/types.ts";
 import type { MemoryRuntime } from "../../memory/runtime.ts";
 import { errMsg } from "../../util/errors.ts";
 import { estimateTokens } from "../../util/text.ts";
 import { PiAuxRunner } from "./aux.ts";
 import { archiveEntries, branchRecords, projectedEntries, replacementFor } from "./entries.ts";
+import { IntentList, intentList } from "./intent-list.ts";
 import { toolRenderers } from "./tool-renderers.ts";
 
 export const STATUS_KEY = "realctx2";
@@ -376,6 +377,19 @@ export class PiAdapter implements HarnessAdapter {
   setStatus(text: string | undefined): void {
     try {
       this.ctx?.ui.setStatus(STATUS_KEY, text);
+    } catch {
+      // no UI in this mode
+    }
+  }
+
+  /** One row per intent right above the footer, where pi would put them all on one line with every other status. */
+  setIntents(stack: readonly Intent[]): void {
+    const ctx = this.ctx;
+    const below = { placement: "belowEditor" } as const;
+    try {
+      if (!stack.length) ctx?.ui.setWidget(STATUS_KEY, undefined);
+      else if (ctx?.mode === "tui") ctx.ui.setWidget(STATUS_KEY, (_tui, theme) => new IntentList(stack, theme), below);
+      else ctx?.ui.setWidget(STATUS_KEY, intentList(stack), below); // RPC clients take lines, not components
     } catch {
       // no UI in this mode
     }

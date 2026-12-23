@@ -182,9 +182,17 @@ The agent can open several intents in one call. List them in the order to work o
 ```
 
 The first intent starts immediately. Each `{"action":"close"}` finishes the current intent and starts
-the next. After the last intent, the stack returns to the enclosing goal, if any. The pi status bar
-shows the current and next intents, e.g. `3 intents: Reproduce the login bug → Fix login`. Use
-`stack` or `status` to see the full queue.
+the next. After the last intent, the stack returns to the enclosing goal, if any.
+
+In pi, the open intents are listed right above the footer: `•` marks an enclosing goal, `→` the current
+intent, and `□` one that waits for its turn. `/realctx2 stack` shows them with their conditions.
+
+```text
+• Ship the login fix
+  → Reproduce the login bug
+  □ Fix login
+  □ Verify the release
+```
 
 Each intent takes one slot in `janus.maxDepth` (default 6). If any intent is invalid, duplicates
 another open purpose, or won't fit, nothing is opened.

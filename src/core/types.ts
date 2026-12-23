@@ -292,6 +292,8 @@ export interface HarnessAdapter {
   modelName(): string;
   notify(text: string, level?: "info" | "warning" | "error"): void;
   setStatus?(text: string | undefined): void;
+  /** The open intents (`SessionState.stack`), for a harness that can show them as a list; empty when none are. */
+  setIntents?(stack: readonly Intent[]): void;
 }
 
 // ───────────────────────────── Aux sessions (Appendix B.2)

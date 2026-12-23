@@ -7,8 +7,10 @@ import { projectedEntries } from "../src/adapters/pi/entries.ts";
 import { applyEditsToMessages, DECISION_PROVIDER, interruptWatch, isInterruptKey, WORKING_MESSAGE, workingRow } from "../src/adapters/pi/index.ts";
 import { CustomMessageComponent, initTheme } from "@earendil-works/pi-coding-agent";
 import { guidanceRenderer, parseGuidance } from "../src/adapters/pi/guidance-renderer.ts";
+import { IntentList, intentList } from "../src/adapters/pi/intent-list.ts";
 import { toolRenderers } from "../src/adapters/pi/tool-renderers.ts";
 import { renderDriftReminder, renderEmptyReminder, renderGuidance, renderLateCards, renderReminder } from "../src/context/render.ts";
+import { SessionState } from "../src/context/state.ts";
 import type { Intent } from "../src/core/types.ts";
 import { DEFAULT_CONFIG, Layout } from "../src/core/config.ts";
 import { resolveProject } from "../src/core/project.ts";
@@ -131,7 +133,9 @@ describe("realctx2 as a pi extension (§4.1–4.4)", () => {
     expect(deliveries).toEqual(expect.arrayContaining([["path", `m:${fact}`], ["gate", `m:${rule}`]]));
     const delivered = b.find((e) => e.customType === "realctx2.delivery" && e.raw.data.delivery.channel === "path")!;
     expect(delivered.raw.data.delivery.entryId).toBe(read.id);
-    expect(r.ui.status.get("realctx2")).toMatch(/^ctx \d+% · 1 intent: Add an email column/);
+    expect(r.ui.status.get("realctx2")).toMatch(/^ctx \d+%/);
+    expect(r.ui.status.get("realctx2")).not.toContain("intent");
+    expect(r.ui.widgets.get("realctx2")).toEqual({ lines: ["→ Add an email column"], placement: "belowEditor" });
     // /realctx2 status works against the live session
     r.ui.notes.length = 0;
     await r.prompt("/realctx2 status");
@@ -147,30 +151,35 @@ describe("realctx2 as a pi extension (§4.1–4.4)", () => {
     expect(existsSync(JSON.parse(readFileSync(join(layout.projectDir(key), "sessions.json"), "utf8"))[0].file)).toBe(true);
   }, 60_000);
 
-  it("previews the current and next intents in pi and advances the preview on close", async () => {
-    const r = await piRig({ cwd: repo(), config: { janus: { driftCooldownRounds: 0 } } });
+  it("lists the open intents above pi's footer, one per row, and moves on when one closes", async () => {
+    const r = await piRig({ cwd: repo(), mode: "tui", config: { janus: { driftCooldownRounds: 0 } } });
     r.decision.handler = janus([]);
     const intents = [
       { label: "Reproduce", done: "test fails" },
       { label: "Fix login", done: "test passes" },
       { label: "Verify the release\nis ready for production", done: "suite passes" },
     ];
-    let afterOpen: string | undefined;
+    const seen: unknown[] = [];
+    const look = (reply: { text: string; tools?: Array<{ name: string; args: Record<string, unknown> }> }) => () => {
+      seen.push(r.ui.widgets.get("realctx2"));
+      return reply;
+    };
     r.main.push(
-      { text: "planning", tools: [{ name: "intent", args: { action: "open", intents } }] },
-      () => {
-        afterOpen = r.ui.status.get("realctx2");
-        return { text: "test fails", tools: [{ name: "intent", args: { action: "close" } }] };
-      },
-      { text: "ready to fix" },
+      look({ text: "planning", tools: [{ name: "intent", args: { action: "open", label: "Ship login", done: "released" } }] }),
+      look({ text: "listing", tools: [{ name: "intent", args: { action: "open", intents } }] }),
+      look({ text: "test fails", tools: [{ name: "intent", args: { action: "close" } }] }),
+      look({ text: "all done", tools: [{ name: "intent", args: { action: "close", all: true } }] }),
+      look({ text: "bye" }),
     );
     await r.prompt("fix login");
-    const results = r.branch().filter((e) => e.role === "toolResult" && e.raw.message.toolName === "intent");
-    expect(results[0]!.text).toContain('1. "Fix login"');
-    expect(results[1]!.text).toContain('Next: "Fix login".');
-    expect(afterOpen).toContain("3 intents: Reproduce → Fix login");
-    expect(afterOpen).not.toContain("Verify the release");
-    expect(r.ui.status.get("realctx2")).toContain("2 intents: Fix login → Verify the release is ready…");
+    expect(seen).toEqual([
+      undefined,
+      { lines: ["→ Ship login"], placement: "belowEditor" },
+      { lines: ["• Ship login", "  → Reproduce", "  □ Fix login", "  □ Verify the release is ready for production"], placement: "belowEditor" },
+      { lines: ["• Ship login", "  → Fix login", "  □ Verify the release is ready for production"], placement: "belowEditor" },
+      undefined,
+    ]);
+    expect(r.ui.status.get("realctx2")).toMatch(/^ctx \d+%$/);
     expect(r.errors).toEqual([]);
     await r.shutdown();
   }, 60_000);
@@ -577,7 +586,7 @@ describe("pressure, compaction and name conflicts in pi", () => {
     const both = await statusText();
     expect(both).toContain("Fix auth flow");
     expect(both).toContain("Check token cache");
-    expect(r.ui.status.get("realctx2")).toContain("2 intents: Check token cache → Fix auth flow");
+    expect(r.ui.widgets.get("realctx2")!.lines).toEqual(["• Fix auth flow", "  → Check token cache"]);
 
     // /tree back to before the second prompt: sub-intent must disappear, root intent stays open
     const nav1 = await r.session.navigateTree(secondUser.id, { summarize: false });
@@ -585,8 +594,7 @@ describe("pressure, compaction and name conflicts in pi", () => {
     const mid = await statusText();
     expect(mid).toContain("Fix auth flow");
     expect(mid).not.toContain("Check token cache");
-    expect(r.ui.status.get("realctx2")).toContain("1 intent: Fix auth flow");
-    expect(r.ui.status.get("realctx2")).not.toContain("→");
+    expect(r.ui.widgets.get("realctx2")!.lines).toEqual(["→ Fix auth flow"]);
 
     // Continue working on the new branch: no stale state or errors
     r.decision.handler = janus([{}]);
@@ -598,7 +606,7 @@ describe("pressure, compaction and name conflicts in pi", () => {
     const navRoot = await r.session.navigateTree(firstUser.id, { summarize: false });
     expect(navRoot.cancelled).toBe(false);
     expect(await statusText()).toContain("Open intents: none");
-    expect(r.ui.status.get("realctx2")).not.toContain("intent");
+    expect(r.ui.widgets.has("realctx2")).toBe(false);
     expect(r.errors).toEqual([]);
     await r.shutdown();
   }, 60_000);
@@ -830,6 +838,32 @@ describe("pressure, compaction and name conflicts in pi", () => {
     const all = draw(true).join("\n");
     for (const m of [...memory, ...turns]) expect(all).toContain(m.id);
     expect(result("search", "Nothing relevant was found. (history: true includes superseded memories)", { mode: "quick", memory: [], turns: [] })).toEqual(["Nothing relevant was found."]);
+  });
+
+  it("lists the open intents as an outline: goals, the current one, then what waits, each on one row", () => {
+    // a real stack: records in the order they were written, some of them waiting at each level
+    const stack = (...items: Array<[id: string, parentId: string | null, queued?: "queued"]>) =>
+      SessionState.from(items.map(([id, parentId, queued]) => ({ type: "realctx2.intent", intent: { id, parentId, label: `Do ${id}`, reason: "", success: "", failure: "", guidanceEntryId: "", openedRound: 0, status: "open", ...(queued ? { queued: true } : {}) } }))).stack;
+    expect(intentList([])).toEqual([]);
+    expect(intentList(stack(["a", null], ["b", null, "queued"], ["c", null, "queued"], ["a1", "a"], ["a2", "a", "queued"], ["a3", "a", "queued"]))).toEqual(["• Do a", "  → Do a1", "  □ Do a2", "  □ Do a3", "□ Do b", "□ Do c"]);
+
+    // too long: the current one stays, with the goals nearest to it and what comes next
+    const deep = Array.from({ length: 6 }, (_, i): [string, string | null] => [`g${i}`, i ? `g${i - 1}` : null]);
+    const queue = Array.from({ length: 6 }, (_, i): [string, string | null, "queued"] => [`q${i}`, "g4", "queued"]);
+    expect(intentList(stack(...deep, ...queue)).map((l) => l.trim())).toEqual(["• Do g2", "• Do g3", "• Do g4", "→ Do g5", "□ Do q0", "□ Do q1", "□ Do q2", "... (5 more, /realctx2 stack)"]);
+    expect(intentList(stack(...deep, ...queue.slice(0, 2)))).toHaveLength(8);
+    expect(intentList(stack(["g", null], ...queue.map(([id]): [string, null, "queued"] => [id, null, "queued"]), ["r", null, "queued"], ["s", null, "queued"]))).toEqual(["→ Do g", "□ Do q0", "□ Do q1", "□ Do q2", "□ Do q3", "□ Do q4", "□ Do q5", "... (2 more, /realctx2 stack)"]);
+
+    // a label cannot break out of its row, and the colors follow pi's theme
+    let color = 31;
+    const theme = { fg: (_c: string, s: string) => `\x1b[${color}m${s}\x1b[39m` } as never;
+    const [intent] = stack(["a", null]);
+    const list = new IntentList([{ ...intent!, label: "Ship\nthe \x1b[2Jlogin fix before Friday" }], theme);
+    expect(list.render(80)).toEqual(["\x1b[31m→\x1b[39m \x1b[31mShip the login fix before Friday\x1b[39m"]);
+    expect(list.render(20).map((l) => l.replace(/\x1b\[[\d;]*m/g, ""))).toEqual(["→ Ship the login ..."]);
+    color = 32;
+    list.invalidate();
+    expect(list.render(80)[0]).toContain("\x1b[32mShip the login fix");
   });
 
   it("keeps the background of pi's box on cut lines", () => {

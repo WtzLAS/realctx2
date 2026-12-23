@@ -93,7 +93,7 @@ export interface PiRig {
   /** Aux roles answer by the JSON schema they were given: a handler per property name found in it. */
   aux: Array<{ when: string; reply: (user: string, system: string) => unknown }>;
   auxCalls: Array<{ system: string; user: string; tools: string[] }>;
-  ui: { notes: Array<{ text: string; level?: string }>; status: Map<string, string | undefined>; confirm: boolean[]; edits: Array<(prefill: string) => string | undefined>; /** `setWorkingMessage` / `setWorkingVisible` calls, as `message:…` and `visible:…`. */ working: string[]; /** `onTerminalInput` listeners subscribed now. */ input: Set<(data: string) => unknown>; /** Drivers for `ctx.ui.custom` screens, one per screen opened; a screen without a driver closes at once. */ screens: Array<(c: Component & { handleInput(data: string): void }, render: () => string) => void>; /** Each custom screen as it first rendered (100 columns, no styling). */ shown: string[] };
+  ui: { notes: Array<{ text: string; level?: string }>; status: Map<string, string | undefined>; /** `setWidget`, as drawn at 100 columns without styling. */ widgets: Map<string, { lines: readonly string[]; placement?: string }>; confirm: boolean[]; edits: Array<(prefill: string) => string | undefined>; /** `setWorkingMessage` / `setWorkingVisible` calls, as `message:…` and `visible:…`. */ working: string[]; /** `onTerminalInput` listeners subscribed now. */ input: Set<(data: string) => unknown>; /** Drivers for `ctx.ui.custom` screens, one per screen opened; a screen without a driver closes at once. */ screens: Array<(c: Component & { handleInput(data: string): void }, render: () => string) => void>; /** Each custom screen as it first rendered (100 columns, no styling). */ shown: string[] };
   /** Terminal input as pi's TUI gets it: extension listeners first, then pi's editor (`app.interrupt` aborts a busy session). */
   press(data: string): void;
   errors: unknown[];
@@ -162,12 +162,18 @@ export async function piRig(o: { cwd: string; mode?: "rpc" | "tui"; config?: Rec
   const sessionDir = join(agentDir, "sessions");
   const sessionManager = o.sessionFile ? SessionManager.open(o.sessionFile, sessionDir) : SessionManager.create(o.cwd, sessionDir);
   const { session } = await createAgentSession({ cwd: o.cwd, agentDir, model: faux.getModel(), thinkingLevel: "off", modelRuntime, resourceLoader, sessionManager, settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, ...(o.settings ?? {}) } as never) });
-  const ui: PiRig["ui"] = { notes: [], status: new Map(), confirm: [], edits: [], working: [], input: new Set(), screens: [], shown: [] };
+  const ui: PiRig["ui"] = { notes: [], status: new Map(), widgets: new Map(), confirm: [], edits: [], working: [], input: new Set(), screens: [], shown: [] };
   const errors: unknown[] = [];
+  const plainTui = { requestRender: () => undefined, terminal: { rows: 40 } };
+  const plainTheme = { fg: (_c: string, t: string) => t, bg: (_c: string, t: string) => t, bold: (t: string) => t };
   const uiContext = new Proxy(
     {
       notify: (text: string, level?: string) => void ui.notes.push({ text, level }),
       setStatus: (key: string, text: string | undefined) => void ui.status.set(key, text),
+      setWidget: (key: string, content: string[] | ((tui: unknown, theme: unknown) => Component) | undefined, options?: { placement?: string }) => {
+        if (content) ui.widgets.set(key, { lines: Array.isArray(content) ? content : content(plainTui, plainTheme).render(100), placement: options?.placement });
+        else ui.widgets.delete(key);
+      },
       setWorkingMessage: (message?: string) => void ui.working.push(`message:${message ?? ""}`),
       setWorkingVisible: (visible: boolean) => void ui.working.push(`visible:${visible}`),
       onTerminalInput: (handler: (data: string) => unknown) => {
@@ -178,8 +184,7 @@ export async function piRig(o: { cwd: string; mode?: "rpc" | "tui"; config?: Rec
       editor: async (_title: string, prefill?: string) => ui.edits.shift()?.(prefill ?? ""),
       custom: (factory: (tui: unknown, theme: unknown, keybindings: unknown, done: (r: unknown) => void) => Component | Promise<Component>) =>
         new Promise((resolve) => {
-          const theme = { fg: (_c: string, t: string) => t, bg: (_c: string, t: string) => t, bold: (t: string) => t };
-          void Promise.resolve(factory({ requestRender: () => undefined, terminal: { rows: 40 } }, theme, {}, resolve)).then((c) => {
+          void Promise.resolve(factory(plainTui, plainTheme, {}, resolve)).then((c) => {
             const render = () => c.render(100).join("\n");
             ui.shown.push(render());
             const drive = ui.screens.shift();

@@ -609,6 +609,7 @@ class PiExtension {
     this.notified.clear();
     this.syncProvider(null);
     this.adapter.setStatus(undefined);
+    this.adapter.setIntents([]);
   }
 
   // ───────────── the command
