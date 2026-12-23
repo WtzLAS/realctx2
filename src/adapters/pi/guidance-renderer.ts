@@ -1,15 +1,15 @@
 /**
- * TUI renderer for realctx2's guidance messages (`realctx2.guidance`) in pi, styled like a tool:
- * a box on the tool background with a bold `realctx2 …` title, one line per closed or opened intent,
- * and the memory cards and path notes behind pi's tool-expand key. Display-only: the model still
- * receives the message text unchanged. The parser follows `renderGuidance`, `renderLateCards` and
- * `renderReminder` (src/context/render.ts); text it does not recognize is shown as is.
+ * How realctx2's guidance messages (`realctx2.guidance`) look in pi's TUI: a box like those of its tools,
+ * drawn with the same rows (./tool-renderers.ts). Display-only: the model still receives the message text
+ * unchanged. The parser follows `renderGuidance`, `renderLateCards`, `renderReminder` and
+ * `renderDriftReminder` (src/context/render.ts), the cards of src/memory/cards.ts and the path notes of
+ * src/memory/delivery.ts; text it does not recognize is shown as is.
  */
-import type { MessageRenderer, MessageRenderOptions } from "@earendil-works/pi-coding-agent";
-import { Box, type Component, Text } from "@earendil-works/pi-tui";
-import { clean, SummaryComponent } from "./tool-renderers.ts";
-
-type Theme = Parameters<MessageRenderer>[2];
+import { basename } from "node:path";
+import type { MessageRenderer } from "@earendil-works/pi-coding-agent";
+import { Box } from "@earendil-works/pi-tui";
+import { cleanLines, type Row, Rows } from "./rows.ts";
+import { alsoHidden, CARD_META, count, type Hit, HITS, hitRows, intentChange, memories, para, passage, quoted, type View, view } from "./tool-renderers.ts";
 
 export interface ParsedGuidance {
   kind: "intent" | "cards" | "reminder" | "drift" | "note";
@@ -93,62 +93,62 @@ export function parseGuidance(content: string): ParsedGuidance {
   return g;
 }
 
-const TITLES: Record<ParsedGuidance["kind"], string> = { intent: "realctx2 intent", cards: "realctx2 memory", reminder: "realctx2 reminder", drift: "realctx2 drift", note: "realctx2" };
+/** `[m:…] metadata` with the text on the next line, or `[m:…] title`. */
+const CARD = /^()\[(m:[0-9a-z]{8})\] (.*)$/;
+/** `- MUST [m:…] text`, `- [m:…] fact · as of …: text` or `- [m:…] title`. */
+const PATH_NOTE = /^- ([A-Z]+ +)?\[(m:[0-9a-z]{8})\] (.*)$/;
+/** The root of another project: third in a card's metadata, and in front of a title: `(/work/app) title`. */
+const ELSEWHERE = /^(?:\w+ · \S+ · ((?:\/|\w:[\\/]).*?)(?: · |$)|\(((?:\/|\w:[\\/])[^()]*)\) )/;
 
-function outcomeStyle(theme: Theme, outcome: string): string {
-  if (outcome === "succeeded") return theme.fg("success", `✓ finished`);
-  if (outcome === "failed") return theme.fg("error", `✗ finished`);
-  return theme.fg("warning", `• finished`);
+function hits(lines: string[], form: RegExp): Hit[] {
+  return lines.flatMap((l, i) => {
+    const m = form.exec(l);
+    if (!m) return [];
+    const head = m[3]!;
+    const root = ELSEWHERE.exec(head);
+    const text = CARD_META.test(head) ? (lines[i + 1] ?? "") : head.slice(root?.[0].length ?? 0).replace(/^\w+ · as of [\d-]+(?: · ⚠ [^:]*)?: /, "");
+    return [{ id: m[2]!, label: root ? basename(root[1] ?? root[2]!) : m[1]?.trim(), text }];
+  });
 }
 
-/** The title, the intent lines and a footer; with `expanded`, also why/give-up and the full body. */
-export function guidanceLines(content: string, expanded: boolean, theme: Theme, hint?: (description: string) => string): { lines: string[]; hidden: boolean } {
-  const g = parseGuidance(content);
-  const muted = (s: string) => theme.fg("muted", s);
-  const extras: string[] = [];
-  if (g.memories) extras.push(`${g.memories} memor${g.memories === 1 ? "y" : "ies"}`);
-  if (g.paths.length) extras.push(`paths ${g.paths.map((p) => clean(p, 60)).join(", ")}`);
-  if (g.kind === "note" && !extras.length) extras.push(clean(g.body.find((l) => l.trim()) ?? "", 120));
-  const title = theme.fg("toolTitle", theme.bold(g.kind === "note" && g.paths.length ? "realctx2 paths" : TITLES[g.kind]));
-  const lines = [title + (extras.length ? `  ${muted(extras.join(" · "))}` : "")];
+/** What the message is about, then what it brought; expanded, all of its text. */
+function guidanceRows(content: string, v: View): Row[] {
+  const lines = cleanLines(content);
+  const g = parseGuidance(lines.join("\n"));
+  const title = (name: string, about = "") => para([v.title(name), about].filter(Boolean).join("  "), v, 3);
+  const listed = (found: Hit[], body: string[]) => (v.expanded || !found.length ? [passage(body, v)] : hitRows(found.slice(0, HITS), Math.max(0, found.length - HITS), v));
 
-  for (const c of g.closed) lines.push(`${outcomeStyle(theme, c.outcome)} ${theme.fg("text", `"${clean(c.label, 120)}"`)}${muted(` · ${clean(c.outcome, 16)}`)}`);
-  if (g.now) {
-    const verb = g.kind === "reminder" ? "still working on" : "now working on";
-    lines.push(`${theme.fg("accent", `→ ${verb}`)} ${theme.fg("text", `"${clean(g.now.label, 120)}"`)}${g.now.inside ? muted(`  inside: ${clean(g.now.inside, 80)}`) : ""}`);
+  if (g.kind === "cards") {
+    const found = hits(g.body, CARD);
+    return [title("realctx2 memory", v.muted(`${memories(found.length)} for ${quoted(g.cardsFor)}`)), ...listed(found, g.body)];
   }
-  if (g.backTo) lines.push(`${theme.fg("accent", "↩ back to")} ${theme.fg("text", `"${clean(g.backTo, 120)}"`)}`);
-  if (g.cardsFor) lines.push(`${theme.fg("accent", "for")} ${theme.fg("text", `"${clean(g.cardsFor, 120)}"`)}`);
-  if (g.emptyReminder) lines.push(muted(clean(g.emptyReminder, expanded ? 400 : 160)));
-  if (g.drift) lines.push(theme.fg("warning", `⚠ ${clean(g.drift, expanded ? 400 : 180)}`));
-  if (expanded && g.why) lines.push(muted(`  Why: ${clean(g.why, 400)}`));
-  if (g.done) lines.push(muted(`  Done when: ${clean(g.done, expanded ? 400 : 160)}`));
-  if (expanded && g.giveUp) lines.push(muted(`  Give up when: ${clean(g.giveUp, 400)}`));
-
-  const body = g.body.join("\n").trim();
-  const hidden = !expanded && Boolean(body || (g.why && g.why.trim()) || (g.giveUp && g.giveUp.trim()));
-  if (expanded && body) {
-    for (const l of body.split("\n").slice(0, 200)) {
-      const indent = " ".repeat(Math.min(8, /^[ \t]*/.exec(l)![0].replace(/\t/g, "  ").length));
-      lines.push(muted(indent + clean(l, 400)) || " ");
-    }
+  if (g.kind === "drift") {
+    // the finding is news to both readers; the call to make about it is only for the agent
+    const [, finding = "", advice] = /^(.*?)(?: (Call `.*))?$/.exec(g.drift ?? "") ?? [];
+    const about = v.warn(finding.replace(/^Your focus/, "Focus"));
+    return [title("realctx2 drift", about), v.expanded ? passage([...(advice ? [advice] : []), ...g.body], v) : `  ${v.more("advice to the agent")}`];
   }
-  else if (hidden) lines.push(theme.fg("dim", hint ? hint("to expand") : "expand to view"));
-  return { lines, hidden };
+  if (g.kind === "note") {
+    if (!g.paths.length) return [title("realctx2"), passage(lines, v)];
+    const found = hits(g.body, PATH_NOTE);
+    // the title names the paths already
+    const body = g.body[0]?.startsWith("[paths] ") ? g.body.slice(1) : g.body;
+    return [title("realctx2 paths", v.muted(`${found.length ? `${count(found.length, "note")} on ` : ""}${g.paths.join(", ")}`)), ...listed(found, body)];
+  }
+  const reminder = g.kind === "reminder";
+  return [
+    title(reminder ? "realctx2 reminder" : "realctx2 intent", v.muted(g.emptyReminder ?? "")),
+    ...intentChange({ ...g, now: g.now?.label, inside: g.now?.inside, verb: reminder ? "→ still working on" : undefined }, v),
+    ...(!v.expanded ? alsoHidden(g.memories, g.paths, v) : g.body.length ? [passage(g.body, v)] : []),
+  ];
 }
 
 /** Registered with `pi.registerMessageRenderer(GUIDANCE_TYPE, …)`. */
 export function guidanceRenderer(): MessageRenderer {
-  return (message, options: MessageRenderOptions, theme) => {
+  return (message, options, theme) => {
     const content = typeof message.content === "string" ? message.content : message.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
-    // pi's tool-expand key also expands custom messages; without a bound key, a plain hint
-    const bound = typeof options.keyText === "function" && typeof options.keyHint === "function" && Boolean(options.keyText("app.tools.expand"));
-    const hint = bound ? (d: string) => options.keyHint("app.tools.expand", d) : undefined;
-    const { lines } = guidanceLines(content, options.expanded, theme, hint);
     const box = new Box(options.outputPad ?? 1, 1, (t) => theme.bg("toolSuccessBg", t));
-    // collapsed: one line each, cut to the width; expanded: wrapped like tool output
-    const inner: Component = options.expanded ? new Text(lines.join("\n"), 0, 0) : new SummaryComponent(lines);
-    box.addChild(inner);
+    box.addChild(new Rows(guidanceRows(content, view(theme, options, options.expanded))));
     return box;
   };
 }

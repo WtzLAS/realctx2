@@ -6,7 +6,7 @@ import { MODEL_COOLDOWN_STRIKES, PiAuxRunner } from "../src/adapters/pi/aux.ts";
 import { projectedEntries } from "../src/adapters/pi/entries.ts";
 import { applyEditsToMessages, DECISION_PROVIDER, interruptWatch, isInterruptKey, WORKING_MESSAGE, workingRow } from "../src/adapters/pi/index.ts";
 import { CustomMessageComponent, initTheme } from "@earendil-works/pi-coding-agent";
-import { guidanceLines, guidanceRenderer, parseGuidance } from "../src/adapters/pi/guidance-renderer.ts";
+import { guidanceRenderer, parseGuidance } from "../src/adapters/pi/guidance-renderer.ts";
 import { toolRenderers } from "../src/adapters/pi/tool-renderers.ts";
 import { renderDriftReminder, renderEmptyReminder, renderGuidance, renderLateCards, renderReminder } from "../src/context/render.ts";
 import type { Intent } from "../src/core/types.ts";
@@ -110,9 +110,10 @@ describe("realctx2 as a pi extension (§4.1–4.4)", () => {
     const plain = (lines: readonly string[]) => lines.map((l) => l.replace(/\x1b\[[0-9;:]*m/g, "").trimEnd()).filter(Boolean);
     expect(collapsed.some((l) => l.includes(sgr("toolSuccessBg")))).toBe(true);
     expect(collapsed.some((l) => l.includes(sgr("customMessageBg")))).toBe(false);
-    expect(plain(collapsed)).toEqual([" realctx2 intent", ' → now working on "Add an email column"', "   Done when: Add an email column is done", " expand to view"]);
+    const change = [" realctx2 intent", ' → now working on "Add an email column"', "   why: because Add an email column", "   done when: Add an email column is done"];
+    expect(plain(collapsed)).toEqual(change);
     view.setExpanded(true);
-    expect(plain(view.render(100))).toEqual([" realctx2 intent", ' → now working on "Add an email column"', "   Why: because Add an email column", "   Done when: Add an email column is done", "   Give up when: Add an email column cannot be done"]);
+    expect(plain(view.render(100))).toEqual([...change, "   give up when: Add an email column cannot be done"]);
     // the first request already carries the realctx2 system prompt section emphasizing the `intent` tool
     expect(r.calls[0]!.system).toContain("<realctx2>\n## Context and memory (realctx2)\n- Messages that start with [t:…] are my own earlier work");
     expect(r.calls[0]!.system).toContain("Intent stack (intent): I maintain my intent stack whenever possible");
@@ -750,144 +751,159 @@ describe("pressure, compaction and name conflicts in pi", () => {
     }
   }, 120_000);
 
-  it("renders compact sanitized TUI tool summaries for all six realctx2 tools", () => {
-    const theme = {
-      fg: (_c: string, s: string) => s,
-      bold: (s: string) => s,
-    } as any;
+  // identity colours: rows compare as plain text
+  const plain = { fg: (_c: string, s: string) => s, bold: (s: string) => s } as any;
+  const call = (key: string, args: unknown, context: unknown = {}, width = 120) => toolRenderers(key, key).renderCall!(args as any, plain, context as any).render(width);
+  const result = (key: string, text: string, details: unknown, o: { expanded?: boolean; isError?: boolean; width?: number } = {}) =>
+    toolRenderers(key, key).renderResult!({ content: [{ type: "text", text }], details } as any, { expanded: o.expanded === true, isPartial: false }, plain, { isError: o.isError === true } as any).render(o.width ?? 120);
 
-    const search = toolRenderers("search", "search");
-    const callLines = search.renderCall!({ query: "auth\x1b[31m cache", mode: "thorough", path: "src/auth" } as any, theme, {} as any).render(120);
-    expect(callLines[0]).toContain("realctx2 search");
-    expect(callLines[0]).toContain("auth cache");
-    expect(callLines[0]).not.toContain("\x1b");
-    expect(callLines[0]).toContain("thorough");
+  it("draws the calls of all six tools: what was asked, sanitized, with the time once it is worth telling", () => {
+    expect(call("search", { query: "auth\x1b[31m cache", mode: "thorough", where: "project", in: ["memory"], path: "src/auth" })).toEqual(["realctx2 search  auth cache · thorough · all sessions · memory only · at src/auth"]);
+    expect(call("recall", { id: "t:abcd1234", page: 2, looking_for: "the race" })).toEqual(["realctx2 recall  t:abcd1234 · page 2 · looking for the race"]);
+    expect(call("inspect", { id: "m:abcd1234", include: ["evidence", "stats"] })).toEqual(["realctx2 inspect  m:abcd1234 · evidence, stats"]);
+    const rule = { text: "one\n\x1b]8;;http://x\x1b\\two\x1b]8;;\x1b\\", kind: "rule", paths: ["a", "b", "c"], pin: true };
+    expect(call("remember", rule)).toEqual(["realctx2 remember  rule · a, b +1 · pinned", "  one", "  two"]);
+    expect(call("remember", rule, { expanded: true })[0]).toBe("realctx2 remember  rule · a, b, c · pinned");
+    expect(call("forget", { target: "m:abcd1234", reason: "moved", purge: true })).toEqual(["realctx2 forget  m:abcd1234 · permanently", "  because: moved"]);
 
-    const resLines = search.renderResult!(
-      {
-        content: [{ type: "text", text: "[m:abcd1234] project · long · as of 2026-11-20\nTokenCache must be single-flight." }],
-        details: { mode: "quick", memory: [{ id: "m:abcd1234", scope: "project", kind: "fact" }], turns: [] },
-      } as any,
-      { expanded: false, isPartial: false },
-      theme,
-      {} as any,
-    ).render(120);
-    expect(resLines[0]).toContain("1 memory");
-    expect(resLines[1]).toContain("m:abcd1234");
-    expect(resLines[1]).toContain("TokenCache must be single-flight.");
-
-    const recall = toolRenderers("recall", "recall");
-    const collapsed = recall.renderResult!(
-      { content: [{ type: "text", text: "huge body line 1\nhuge body line 2" }], details: { id: "o:12345678", type: "output", tool: "bash", tokens: 9000, page: 1, pages: 3 } } as any,
-      { expanded: false, isPartial: false },
-      theme,
-      {} as any,
-    ).render(120);
-    expect(collapsed[0]).toContain("o:12345678");
-    expect(collapsed[0]).toContain("page 1/3");
-    expect(collapsed.join("\n")).not.toContain("huge body line 1");
-    const expanded = recall.renderResult!(
-      { content: [{ type: "text", text: "huge body line 1\nhuge body line 2" }], details: { id: "o:12345678", type: "output", tool: "bash", tokens: 9000, page: 1, pages: 3 } } as any,
-      { expanded: true, isPartial: false },
-      theme,
-      {} as any,
-    ).render(120);
-    expect(expanded.join("\n")).toContain("huge body line 1");
-
-    const remember = toolRenderers("remember", "remember");
-    const remErr = remember.renderResult!({ content: [{ type: "text", text: "bad input" }], isError: true } as any, { expanded: false, isPartial: false }, theme, { isError: true } as any).render(120);
-    expect(remErr[0]).toContain("✗ bad input");
-
-    const intent = toolRenderers("intent", "intent");
-    const intentCall = intent.renderCall!({ action: "shift", label: "Write tests\x1b[31m", outcome: "success", all: true } as any, theme, {} as any).render(120);
-    expect(intentCall[0]).toContain("realctx2 intent");
-    expect(intentCall[0]).toContain('shift · "Write tests" · success · all');
-    const intentRes = intent.renderResult!(
-      {
-        content: [{ type: "text", text: 'Closed "Old" (succeeded).\nOpened "Write tests".' }],
-        details: { action: "shift", closed: [{ label: "Old", outcome: "succeeded" }], opened: { label: "Write tests", done: "vitest green" }, cards: 2 },
-      } as any,
-      { expanded: false, isPartial: false },
-      theme,
-      {} as any,
-    ).render(120);
-    expect(intentRes).toEqual(['✓ closed "Old" · succeeded', '→ opened "Write tests"', "  Done when: vitest green", "  +2 proactive memories"]);
-    const intents = [{ label: "Diagnose", done: "bug found" }, { label: "Fix\x1b[31m", done: "tests pass" }];
-    expect(intent.renderCall!({ action: "open", intents } as any, theme, {} as any).render(120)[0]).toContain("open · 2 intents: Diagnose, Fix");
-    expect(intent.renderCall!({ action: "open", intents: intents.slice(0, 1) } as any, theme, {} as any).render(120)[0]).toContain("open · 1 intent: Diagnose");
-    const batchRes = intent.renderResult!(
-      { content: [], details: { action: "open", opened: intents[0], queued: intents.slice(1) } } as any,
-      { expanded: false, isPartial: false }, theme, {} as any,
-    ).render(120);
-    expect(batchRes).toEqual(['→ opened "Diagnose"', "  Done when: bug found", "  □ Fix"]);
+    // an intent call names its intents until the result does; arguments may still be streaming
+    const shift = { action: "shift", label: "Write tests\x1b[31m", outcome: "success", all: true };
+    expect(call("intent", shift)).toEqual(['realctx2 intent  shift "Write tests" · success · all']);
+    expect(call("intent", shift, { isPartial: false, isError: false, durationMs: 5_440 })).toEqual(["realctx2 intent  shift · 5.4s"]);
+    expect(call("intent", shift, { isPartial: false, isError: true, durationMs: 12 })).toEqual(['realctx2 intent  shift "Write tests" · success · all']);
+    expect(call("intent", { action: "open", intents: [{ label: "Diagnose" }, { label: "Fix" }] })).toEqual(["realctx2 intent  open 2 intents: Diagnose, Fix"]);
+    expect(call("intent", { action: "open", intents: [{}] })).toEqual(["realctx2 intent  open 1 intent"]);
+    expect(call("search", { query: "q" }, { isPartial: false, durationMs: 87_166 })).toEqual(["realctx2 search  q · 1m 27s"]);
+    for (const key of ["search", "recall", "inspect", "remember", "forget", "intent"]) expect(call(key, undefined)).toEqual([`realctx2 ${key}`]);
   });
 
-  it("renders every guidance form tool-style: closures, kindles, back-to, late cards, reminders and path notes, sanitized", () => {
+  it("ticks only what was done, and says what happened otherwise", () => {
+    const first = (key: string, text: string, details: unknown) => result(key, text, details)[0];
+    expect(first("remember", "Remembered as [m:abcd1234] (project · short-term · fact · urgency hint).", { status: "created", id: "m:abcd1234", scope: "project" })).toBe("✓ remembered  m:abcd1234 · project");
+    expect(first("remember", "Merged into [m:abcd1234] (global · long-term · fact · urgency hint).", { status: "merged", id: "m:abcd1234", scope: "global" })).toBe("✓ merged into an existing memory  m:abcd1234 · global");
+    expect(first("remember", "Not stored: no writable scope.", { status: "discarded" })).toBe("• Not stored: no writable scope.");
+    expect(first("forget", '[m:abcd1234] "CI runs on "Node 20"" (project) is already retired.', { status: "already", id: "m:abcd1234", scope: "project" })).toBe('• already retired "CI runs on "Node 20""');
+    expect(first("forget", "Nothing was changed.", { status: "not-found", id: "m:abcd1234" })).toBe("• Nothing was changed.");
+    expect(result("intent", "", { action: "close", closed: [{ label: "A", outcome: "failed" }, { label: "B", outcome: "set aside" }], stack: ["C"] })).toEqual(['✗ failed "A"', '• set aside "B"', '↩ back to "C"']);
+    expect(result("remember", "bad\x1b[2J input", {}, { isError: true })).toEqual(["✗ bad input"]);
+  });
+
+  it("previews long texts when collapsed, and shows all of them, wrapped and indented, when expanded", () => {
+    const body = Array.from({ length: 200 }, (_, i) => (i % 2 ? `    indented ${i}` : `line ${i} ${"word ".repeat(12).trim()}`));
+    const text = [`[o:12345678 · stored output of bash · 9000 tokens · page 1/3]`, ...body, "[page 1 of 3: recall with page: 2 continues]"].join("\n");
+    const details = { id: "o:12345678", type: "output", tool: "bash", tokens: 9000, page: 1, pages: 3 };
+    const collapsed = result("recall", text, details);
+    expect(collapsed).toEqual(["stored output of bash · 9000 tokens · page 1/3", ...body.slice(0, 5).map((l) => `  ${l}`), "  ... (195 more lines)"]);
+    expect(result("recall", text, details, { expanded: true })).toEqual([collapsed[0], ...body.map((l) => `  ${l}`)]);
+    // narrow: nothing is cut off, and no line is wider than the terminal
+    const narrow = result("recall", text, details, { expanded: true, width: 30 });
+    expect(narrow.every((l) => l.length <= 30)).toBe(true);
+    expect(narrow.join(" ").replace(/\s+/g, " ")).toContain(body.join(" ").replace(/\s+/g, " "));
+
+    // a raw turn arrives between its neighbours: the preview is the turn itself
+    const turn = "[r:bbbbbbbb · raw turn · 2026-11-20 10:00]\n[r:aaaaaaaa] user: before\n\n[r:bbbbbbbb] assistant: the one\nsecond line\n\n[r:cccccccc] tool bash: after";
+    expect(result("recall", turn, { id: "r:bbbbbbbb", type: "raw", page: 1, pages: 1 })).toEqual(["raw turn · 2026-11-20 10:00", "  assistant: the one", "  second line", "  ... (4 more lines)"]);
+
+    // a call's text has a limit too, and one line left over is shown rather than announced
+    expect(call("remember", { text: "a\nb\nc\nd" })).toEqual(["realctx2 remember", "  a", "  b", "  c", "  d"]);
+    const keys = { keyText: () => "ctrl+o", keyHint: (_k: string, d: string) => `ctrl+o ${d}` };
+    expect(call("remember", { text: "a\nb\nc\nd\ne" }, keys)).toEqual(["realctx2 remember", "  a", "  b", "  c", "  ... (2 more lines, ctrl+o to expand)"]);
+    expect(call("remember", { text: "a\nb\nc\nd\ne" }, { ...keys, expanded: true })).toEqual(["realctx2 remember", "  a", "  b", "  c", "  d", "  e"]);
+  });
+
+  it("lists both memories and turns of a search, and names what is hidden", () => {
+    const memory = Array.from({ length: 7 }, (_, i) => ({ id: `m:aaaaaaa${i}`, scope: "project", kind: "fact", project_root: i ? "/work/app" : "/work/other" }));
+    const turns = [{ id: "r:bbbbbbb1", kind: "raw" }, { id: "t:bbbbbbb2", kind: "precip" }, { id: "r:bbbbbbb3", kind: "raw" }];
+    const text = `Memory:\n${memory.map((m, i) => `[${m.id}] project · short-term · as of 2026-11-20\nFact ${i}: ${"x".repeat(100)}`).join("\n\n")}\n\nTurns (this session):\n[r:bbbbbbb1] tool bash · 2026-11-20 10:39 · earlier session: ok ⏎ done\n[t:bbbbbbb2] consolidated intent · 2026-11-21 10:39: [t:bbbbbbb2 · intent "Fix it" · succeeded · details archived] ⏎ I fixed it\n[r:bbbbbbb3] user · 2026-11-22 10:39: thanks`;
+    const draw = (expanded: boolean) => toolRenderers("search", "search").renderResult!({ content: [{ type: "text", text }], details: { mode: "quick", memory, turns, deliveries: [{ id: "m:aaaaaaa1", text: "Delivered text\nmore" }] } } as any, { expanded, isPartial: false }, plain, { cwd: "/work/app/src" } as any).render(80).map((l) => l.replace(/\x1b\[[\d;]*m/g, ""));
+    const cut = (start: string) => `${start.padEnd(77, "x")}...`;
+    expect(draw(false)).toEqual([
+      "7 memories · 3 turns",
+      cut("  m:aaaaaaa0  other  Fact 0: "), // from another project
+      "  m:aaaaaaa1  Delivered text",
+      cut("  m:aaaaaaa2  Fact 2: "),
+      cut("  m:aaaaaaa3  Fact 3: "),
+      "  r:bbbbbbb1  tool bash · 2026-11-20  ok done",
+      '  t:bbbbbbb2  2026-11-21  intent "Fix it" · succeeded: I fixed it',
+      "  ... (4 more)",
+    ]);
+    const all = draw(true).join("\n");
+    for (const m of [...memory, ...turns]) expect(all).toContain(m.id);
+    expect(result("search", "Nothing relevant was found. (history: true includes superseded memories)", { mode: "quick", memory: [], turns: [] })).toEqual(["Nothing relevant was found."]);
+  });
+
+  it("keeps the background of pi's box on cut lines", () => {
+    initTheme("dark");
+    const colour = { fg: (_c: string, s: string) => `\x1b[31m${s}\x1b[39m`, bold: (s: string) => `\x1b[1m${s}\x1b[22m` } as any;
+    const lines = toolRenderers("search", "search").renderResult!({ content: [{ type: "text", text: "" }], details: { mode: "quick", memory: [{ id: "m:abcd1234" }], turns: [], deliveries: [{ id: "m:abcd1234", text: "long ".repeat(40) }] } } as any, { expanded: false, isPartial: false }, colour, {} as any).render(40);
+    expect(lines[1]).toContain("...");
+    expect(lines.join("")).not.toContain("\x1b[0m"); // a full reset would end the background as well
+  });
+
+  it("draws every guidance form like the tools: memories and path notes by their text, findings without the agent's advice, sanitized", () => {
     const theme = { fg: (_c: string, s: string) => s, bold: (s: string) => s, bg: (_c: string, s: string) => s } as any;
     const intent = (id: string, label: string, parentId: string | null = null): Intent => ({ id, parentId, label, reason: `because ${label}`, success: `${label} is done`, failure: `${label} is stuck`, guidanceEntryId: "", openedRound: 0, status: "open" });
-    const cards = '[m:abcd1234] project · fact · as of 2026-11-20\nTokenCache must be single-flight.\n  "we saw a stampede" — t:12345678\n\n[m:efgh5678] project · rule MUST\nNever edit generated files.';
-    const paths = "[paths] src/auth/cache.ts\nsrc/auth\n- [m:ijkl9012] caption";
+    const message = (text: string) => ({ role: "custom" as const, customType: "realctx2.guidance", content: [{ type: "text" as const, text }], display: true, timestamp: 0 });
+    const opts = { outputPad: 0, keyText: () => "ctrl+o", keyHint: (_k: unknown, d: string) => `ctrl+o ${d}` } as any;
+    // without the empty first and last line of the box, and its padding
+    const draw = (text: string, expanded = false, width = 200) => guidanceRenderer()(message(text), { ...opts, expanded }, theme)!.render(width).slice(1, -1).map((l) => l.trimEnd());
+    const asBody = (text: string) => text.replace(/\[(m:\w{8})\] /g, "$1  ").split("\n").map((l) => (l ? `  ${l}` : ""));
+    const cards = '[m:abcd1234] project · short-term · fact · as of 2026-11-20\nTokenCache must be single-flight.\n  "we saw a stampede" — t:12345678\n\n[m:efgh5678] project · long-term · /work/tools · rule MUST · as of 2026-11-20\nNever edit generated files.\n\n[m:ijkl9012] (/work/other-app) The proxy drops idle sockets';
+    const paths = "[paths] src/auth/cache.ts, src/auth/login.ts\nsrc/auth\n- MUST   [m:mnop3456] Keep the lock\n- [m:qrst7890] fact · as of 2026-11-20 · ⚠ file changed since: It was slow\n- [m:uvwx1234] a caption";
 
-    // closures and a kindle with cards and path notes: summary collapsed, everything expanded
+    // cards that arrive after their intent opened: the memories, and where those of other projects are from
+    const late = renderLateCards(intent("c", "Make the cache single-flight"), cards);
+    const lateTitle = 'realctx2 memory  3 memories for "Make the cache single-flight"';
+    expect(draw(late)).toEqual([
+      lateTitle,
+      "  m:abcd1234  TokenCache must be single-flight.",
+      "  m:efgh5678  tools  Never edit generated files.",
+      "  m:ijkl9012  other-app  The proxy drops idle sockets",
+      "  ... (full text, ctrl+o to expand)",
+    ]);
+    expect(draw(late, true)).toEqual([lateTitle, ...asBody(cards)]);
+    const many = draw(renderLateCards(intent("c", "Big"), Array.from({ length: 8 }, (_, i) => `[m:aaaaaaa${i}] title ${i}`).join("\n\n")));
+    expect(many).toHaveLength(8);
+    expect(many.slice(-2)).toEqual(["  m:aaaaaaa5  title 5", "  ... (2 more, ctrl+o to expand)"]);
+
+    // a drift check: the finding; what the agent should call is behind the key
+    const drift = renderDriftReminder('Your focus appears to have moved into a distinct sub-purpose inside "Fix login". Call `intent` with action "open" to push a sub-intent.', [intent("a", "Fix login")]);
+    expect(parseGuidance(drift)).toMatchObject({ kind: "drift", body: ['Current stack: "Fix login"'] });
+    const driftTitle = 'realctx2 drift  Focus appears to have moved into a distinct sub-purpose inside "Fix login".';
+    expect(draw(drift)).toEqual([driftTitle, "  ... (advice to the agent, ctrl+o to expand)"]);
+    expect(draw(drift, true)).toEqual([driftTitle, '  Call `intent` with action "open" to push a sub-intent.', '  Current stack: "Fix login"']);
+
+    // path notes: rules with their weight, the text without its tags
+    const pathsTitle = "realctx2 paths  3 notes on src/auth/cache.ts, src/auth/login.ts";
+    expect(draw(paths)).toEqual([pathsTitle, "  m:mnop3456  MUST  Keep the lock", "  m:qrst7890  It was slow", "  m:uvwx1234  a caption", "  ... (full text, ctrl+o to expand)"]);
+    expect(draw(paths, true)).toEqual([pathsTitle, ...asBody(paths).slice(1)]);
+
+    // closures and a new intent with cards and path notes
     const text = renderGuidance({ closed: [{ intent: intent("a", 'Explore the "auth" code'), outcome: "success" }, { intent: intent("b", "Try a lock"), outcome: "abandoned" }], kindled: intent("c", "Make the cache single-flight", "p"), parentLabel: "Fix login", cards, paths });
-    expect(parseGuidance(text)).toMatchObject({ kind: "intent", closed: [{ label: 'Explore the "auth" code', outcome: "succeeded" }, { label: "Try a lock", outcome: "set aside" }], now: { label: "Make the cache single-flight", inside: "Fix login" }, memories: 2, paths: ["src/auth/cache.ts"] });
-    const collapsed = guidanceLines(text, false, theme, (d) => `ctrl+o ${d}`);
-    expect(collapsed.hidden).toBe(true);
-    expect(collapsed.lines).toEqual([
-      "realctx2 intent  2 memories · paths src/auth/cache.ts",
-      '✓ finished "Explore the "auth" code" · succeeded',
-      '• finished "Try a lock" · set aside',
-      '→ now working on "Make the cache single-flight"  inside: Fix login',
-      "  Done when: Make the cache single-flight is done",
-      "ctrl+o to expand",
-    ]);
-    const expanded = guidanceLines(text, true, theme).lines;
-    expect(expanded).toEqual(expect.arrayContaining(["  Why: because Make the cache single-flight", "  Give up when: Make the cache single-flight is stuck", "Memory that may help:", "TokenCache must be single-flight.", '  "we saw a stampede" — t:12345678', "[paths] src/auth/cache.ts", "- [m:ijkl9012] caption"]));
-    expect(expanded).not.toContain("ctrl+o to expand");
+    expect(parseGuidance(text)).toMatchObject({ kind: "intent", closed: [{ label: 'Explore the "auth" code', outcome: "succeeded" }, { label: "Try a lock", outcome: "set aside" }], now: { label: "Make the cache single-flight", inside: "Fix login" }, memories: 3, paths: ["src/auth/cache.ts, src/auth/login.ts"] });
+    const change = ["realctx2 intent", '✓ finished "Explore the "auth" code"', '• set aside "Try a lock"', '→ now working on "Make the cache single-flight" · inside "Fix login"', "  why: because Make the cache single-flight", "  done when: Make the cache single-flight is done"];
+    expect(draw(text)).toEqual([...change, "  ... (3 memories that may help · notes on src/auth/cache.ts +1, ctrl+o to expand)"]);
+    expect(draw(text, true)).toEqual([...change, "  give up when: Make the cache single-flight is stuck", "  Memory that may help:", ...asBody(cards), ...asBody(paths)]);
+    expect(draw(renderGuidance({ closed: [{ intent: intent("d", "Run tests"), outcome: "failure" }], backTo: intent("p", "Fix login") }))).toEqual(["realctx2 intent", '✗ failed "Run tests"', '↩ back to "Fix login"', "  done when: Fix login is done"]);
 
-    // closure with back-to: nothing hidden, no hint
-    const back = guidanceLines(renderGuidance({ closed: [{ intent: intent("d", "Run tests"), outcome: "failure" }], backTo: intent("p", "Fix login") }), false, theme);
-    expect(back).toEqual({ hidden: false, lines: ["realctx2 intent", '✗ finished "Run tests" · failed', '↩ back to "Fix login"', "  Done when: Fix login is done"] });
-
-    // late cards, reminder, a path-only note and unrecognized text
-    expect(guidanceLines(renderLateCards(intent("c", "Make the cache single-flight"), cards), false, theme, (d) => d).lines).toEqual(["realctx2 memory  2 memories", 'for "Make the cache single-flight"', "to expand"]);
-    expect(guidanceLines(renderReminder(intent("c", "Make the cache single-flight"), "Fix login"), true, theme).lines).toEqual([
-      "realctx2 reminder",
-      '→ still working on "Make the cache single-flight"  inside: Fix login',
-      "  Done when: Make the cache single-flight is done",
-      "  Give up when: Make the cache single-flight is stuck",
-    ]);
-    expect(guidanceLines(paths, false, theme, (d) => d).lines).toEqual(["realctx2 paths  paths src/auth/cache.ts", "to expand"]);
-    expect(guidanceLines("something else\nsecond line", false, theme).lines).toEqual(["realctx2  something else", "expand to view"]);
-    // drift reminder and empty-stack reminder forms
-    const driftText = renderDriftReminder('Your focus shifted. Call `intent` with action "shift".', [intent("a", "Fix login")]);
-    expect(parseGuidance(driftText)).toMatchObject({ kind: "drift", drift: 'Your focus shifted. Call `intent` with action "shift".' });
-    expect(guidanceLines(driftText, false, theme).lines).toEqual([
-      "realctx2 drift",
-      '⚠ Your focus shifted. Call `intent` with action "shift".',
-      "expand to view",
-    ]);
-    const emptyText = renderEmptyReminder(8, "intent");
-    expect(parseGuidance(emptyText)).toMatchObject({ kind: "reminder", emptyReminder: expect.stringContaining("No active intent on the stack after 8 rounds.") });
-    expect(guidanceLines(emptyText, false, theme).lines[0]).toBe("realctx2 reminder");
-    const remWithHint = renderReminder(intent("c", "Make the cache single-flight", "p"), "Fix login", "intent");
-    expect(parseGuidance(remWithHint)).toMatchObject({ kind: "reminder", now: { label: "Make the cache single-flight", inside: "Fix login" }, done: "Make the cache single-flight is done", giveUp: "Make the cache single-flight is stuck" });
+    // reminders, and text that is not recognized
+    const reminder = renderReminder(intent("c", "Make the cache single-flight", "p"), "Fix login", "intent");
+    expect(parseGuidance(reminder)).toMatchObject({ kind: "reminder", now: { label: "Make the cache single-flight", inside: "Fix login" }, done: "Make the cache single-flight is done", giveUp: "Make the cache single-flight is stuck" });
+    expect(draw(reminder)).toEqual(["realctx2 reminder", '→ still working on "Make the cache single-flight" · inside "Fix login"', "  done when: Make the cache single-flight is done"]);
+    expect(draw(renderEmptyReminder(8, "intent"))[0]).toMatch(/^realctx2 reminder {2}No active intent on the stack after 8 rounds\./);
+    expect(draw("something else\nsecond line")).toEqual(["realctx2", "  something else", "  second line"]);
 
     // untrusted labels and card text cannot inject terminal sequences
-    const evil = renderGuidance({ closed: [], kindled: intent("e", "Fix \x1b[31mred\x1b]0;title\x07 bug"), cards: "[m:abcd1234] project\n\x1b[2Jwipe" });
-    const shown = guidanceLines(evil, true, theme).lines.join("\n");
-    expect(shown).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f]/);
-    expect(shown).toContain('→ now working on "Fix red bug"');
+    const evil = draw(renderGuidance({ closed: [], kindled: intent("e", "Fix \x1b[31mred\x1b]0;title\x07 bug"), cards: "[m:abcd1234] project\n\x1b[2Jwipe" }), true);
+    expect(evil.join("")).not.toMatch(/[\x00-\x1f\x7f]/);
+    expect(evil).toEqual(expect.arrayContaining(['→ now working on "Fix red bug"', "  wipe"]));
 
-    // the component: a box on the tool background, collapsed lines cut to the width, expanded lines wrapped
-    const bgTheme = { ...theme, bg: (c: string, s: string) => `<${c}>${s}` };
-    const message = { role: "custom" as const, customType: "realctx2.guidance", content: [{ type: "text" as const, text }], display: true, timestamp: 0 };
-    const opts = { outputPad: 1, keyText: () => "ctrl+o", keyHint: (_k: unknown, d: string) => `ctrl+o ${d}` } as any;
-    const box = guidanceRenderer()(message, { ...opts, expanded: false }, bgTheme)!.render(40);
-    expect(box.every((l) => l.startsWith("<toolSuccessBg>"))).toBe(true);
-    expect(box).toHaveLength(collapsed.lines.length + 2); // vertical padding
-    const wrapped = guidanceRenderer()(message, { ...opts, expanded: true }, bgTheme)!.render(40);
-    expect(wrapped.length).toBeGreaterThan(expanded.length + 2);
+    // the box: on the tool background, no wider than the terminal; expanded, nothing is cut off
+    const box = guidanceRenderer()(message(text), { ...opts, outputPad: 1, expanded: false }, { ...theme, bg: (c: string, s: string) => `<${c}>${s}` })!.render(40);
+    expect(box.every((l) => l.startsWith("<toolSuccessBg> "))).toBe(true);
+    for (const expanded of [false, true]) expect(draw(text, expanded, 40).every((l) => l.replace(/\x1b\[[\d;]*m/g, "").length <= 40)).toBe(true);
+    const words = (lines: string[]) => lines.join(" ").replace(/\s+/g, " ");
+    expect(words(draw(text, true, 40))).toBe(words(draw(text, true)));
   });
 
   it("counts pi cache_warm usage entries in PiAdapter.lastCacheWriteAt and warns on competing context managers", () => {

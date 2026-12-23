@@ -690,7 +690,7 @@ These run deterministically after the answers arrive and produce at most one `Dr
 #### 5.2.6 Guidance and marker messages
 
 - Periodic markers, drift reminders, and late proactive cards are rendered from templates with no LLM call and appended as `custom_message` (`realctx2.guidance`).
-- In pi's TUI they are drawn like realctx2's tools via `pi.registerMessageRenderer` (`src/adapters/pi/guidance-renderer.ts`): titled `realctx2 intent`, `realctx2 reminder`, `realctx2 drift`, `realctx2 memory` (for late cards), or `realctx2 paths`, with terminal control sequences stripped.
+- In pi's TUI they are drawn like realctx2's tools (§8.1.4) via `pi.registerMessageRenderer` (`src/adapters/pi/guidance-renderer.ts`), titled `realctx2 drift`, `realctx2 memory` (late cards) or `realctx2 paths`. Cards and path notes are listed by their text. A drift reminder shows what was noticed, and its advice to the agent only when expanded. Periodic markers are not displayed.
 
 ```text
 [intent] Drift check: "Fix flaky auth test" appears complete (succeeded) and work is moving on — call `intent` with action "shift" to update the stack.
@@ -2196,7 +2196,7 @@ Different harnesses on one machine may use different versions of realctx2.
 
 The agent gets one set of tools for memory, intent tracking, and consolidated context (decided). Memories and earlier turns are searched, opened and inspected the same way, so v0.3's `ctx_` and `mem_` tool pairs are merged and the prefixes dropped.
 
-Parameters use JSON Schema, as pi's `registerTool` expects. Every result returns `content` (text for the model) and `details` (structured data for TUI renderers and the ledger).
+Parameters use JSON Schema, as pi's `registerTool` expects. Every result returns `content` (text for the model) and `details` (structured data for TUI renderers, §8.1.4, and the ledger).
 
 | Tool | Replaces (v0.3) | Parameters | Returns |
 |---|---|---|---|
@@ -2238,6 +2238,16 @@ pi lets a tool registered later replace an earlier one with the same name; that 
 - **Reporting** goes to `ctx.ui.notify(…, "error")`, the status line and `doctor`.
 - **Renaming.** `tools.names` in the configuration renames any of the six tools, for example `{ "search": "memsearch" }`. The system-prompt section and the tool descriptions use the effective names.
 - **Claude Code** prefixes plugin tools (`mcp__plugin_realctx2_realctx2__search`), so they can't clash with built-in tools or with other servers' tools.
+
+#### 8.1.4 How pi draws the tools
+
+In pi's TUI, realctx2 draws its own calls and results for the person reading along (`renderCall` and `renderResult`, `src/adapters/pi/tool-renderers.ts`). This is display-only: the model gets the tool's text unchanged.
+
+- **Collapsed**, a tool takes a few lines that say what was asked and what came of it. Memories and turns are listed by their text, not their metadata; a change is stated with its outcome (`✓ remembered`, `✓ retired "…"` with the command that undoes it, `→ now working on "…"`). What is left out is announced with pi's expand key: `... (12 more lines, ctrl+o to expand)`.
+- **Expanded**, it shows all of the text, wrapped to the width of the terminal with its indentation kept.
+- **Source.** Rows use `details` where it has the content, and otherwise parse the text the tools print. `test/tools.test.ts` draws real results, so a change to that text that breaks the rows fails there.
+- **Untrusted text** (queries, labels, memory text) loses its terminal control sequences before it is drawn (`src/adapters/pi/rows.ts`).
+- **HTML export.** `/export` uses the same functions for tools; guidance messages appear there as plain text. `pi --export` does not run extensions, so it shows the plain arguments and text.
 
 ### 8.2 System-prompt section
 

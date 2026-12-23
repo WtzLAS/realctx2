@@ -1,9 +1,13 @@
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
+import { guidanceRenderer } from "../src/adapters/pi/guidance-renderer.ts";
+import { toolRenderers } from "../src/adapters/pi/tool-renderers.ts";
+import { GUIDANCE_TYPE, renderLateCards } from "../src/context/render.ts";
 import { Layout } from "../src/core/config.ts";
 import { Host } from "../src/core/host.ts";
-import type { CommandIO, ToolDef } from "../src/core/types.ts";
+import type { CommandIO, Intent, ToolDef } from "../src/core/types.ts";
+import { renderCards } from "../src/memory/cards.ts";
 import { rawTurnId } from "../src/storage/turnindex.ts";
 import { promptSection } from "../src/tools/index.ts";
 import { FakeAux, FakeDecision } from "./helpers/fakes.ts";
@@ -410,6 +414,76 @@ describe("agent tools (§8.1)", () => {
     const closed = await r.s.tool(r.tools.intent!, { action: "close", all: true, outcome: "success" });
     expect(closed.isError).toBe(false);
     expect(closed.text).toContain("Stack: (empty)");
+    await r.host.shutdown({ spawnWorker: false });
+  });
+});
+
+describe("tool rows in pi's TUI", () => {
+  it("draw what the tools really return", async () => {
+    const r = await rig();
+    const theme = { fg: (_c: string, s: string) => s, bold: (s: string) => s };
+    const run = async (key: string, args: Record<string, unknown>) => {
+      const res = await r.s.tool(r.tools[key]!, args);
+      const draw = (expanded: boolean) => toolRenderers(key).renderResult!({ content: [{ type: "text", text: res.text }], details: res.details } as never, { expanded, isPartial: false }, theme as never, { isError: res.isError, cwd: r.repo } as never).render(200);
+      return { text: res.text, rows: draw(false), expanded: draw(true) };
+    };
+
+    const fact = await run("remember", { text: "TokenCache.refresh must be single-flight.\nConcurrent refreshes race.", scope: "project", urgency: "hint", paths: ["src/auth/tokenCache.ts"] });
+    const id = idOf(fact.text);
+    expect(fact.rows).toEqual([`✓ remembered  m:${id} · project`]);
+    expect(fact.expanded).toEqual([`✓ remembered  m:${id} · project · short-term · fact · urgency hint`, "  Anchored at src/auth/tokenCache.ts."]);
+    const rule = idOf((await run("remember", { text: "Auth code must not log tokens.", kind: "rule", severity: "must", scope: "project", urgency: "caption", paths: ["src/auth/"] })).text);
+
+    await r.s.round("the refresh race shows up under load", [{ name: "bash", args: { command: "pnpm test auth" }, output: "FAIL tokenCache refresh race: expected 1 fetch, got 2" }]);
+    const found = await run("search", { query: "token cache refresh race" });
+    expect(found.rows[0]).toMatch(/^\d memor(?:y|ies) · \d turns?$/);
+    expect(found.rows[1]).toBe(`  m:${id}  TokenCache.refresh must be single-flight.`);
+    expect(found.rows).toContainEqual(expect.stringMatching(/^  r:[0-9a-z]{8}  tool bash · 2026-11-20  FAIL tokenCache refresh race: expected 1 fetch/));
+    const ruled = await run("search", { query: "single-flight refresh", path: "src/auth/tokenCache.ts", in: ["memory"] });
+    expect(ruled.rows.slice(0, 2)).toEqual(["1 rule in force · 1 memory", `  m:${rule}  MUST Auth code must not log tokens`]);
+    expect((await run("search", { query: "kubernetes ingress annotations", in: ["turns"] })).rows).toEqual(["Nothing relevant was found."]);
+
+    r.aux.on("qemem.planner", () => ({ need: "the race", answer_type: "fact", aggregate: false, temporal: false, queries: ["refresh race"] }));
+    r.aux.on("qemem.constructor", () => ({ cards: [{ claim: "Refreshes must not overlap.", role: "answer_candidate", sources: [`m:${id}`], quote: "must be single-flight", time: "2026-11-20" }], sufficient: false, missing: ["who found it."], gapQueries: [] }));
+    expect((await run("search", { query: "why single-flight?", mode: "thorough" })).rows).toEqual(["1 finding · question not settled", "  • Refreshes must not overlap.", "  still missing: who found it", "  ... (full text)"]);
+
+    expect((await run("recall", { id: `m:${id}` })).rows).toEqual(["project · short-term · as of 2026-11-20 · src/auth/tokenCache.ts", "  TokenCache.refresh must be single-flight.", "  Concurrent refreshes race."]);
+    const said = (await r.s.h.listEntries()).find((e) => e.rawText === "the refresh race shows up under load")!;
+    const turn = await run("recall", { id: rawTurnId("sess-tools", said.id) });
+    expect(turn.rows[0]).toMatch(/^raw turn · 2026-11-20 \d\d:\d\d$/);
+    expect(turn.rows[1]).toBe("  assistant: the refresh race shows up under load");
+    expect(turn.rows.at(-1)).toMatch(/^  \.\.\. \(\d+ more lines\)$/);
+
+    const about = await run("inspect", { id: `m:${id}` });
+    expect(about.rows.slice(0, 3)).toEqual(["TokenCache.refresh must be single-flight", "  project · short-term · fact · urgency hint (set by agent)", "  created 2026-11-20 · as of 2026-11-20 · origin explicit"]);
+
+    const open = await run("intent", { action: "open", intents: [{ label: "Trace the race", done: "cause known", reason: "tests flake", give_up: "cannot reproduce" }, { label: "Fix token expiry", done: "tokens refresh" }] });
+    expect(open.rows.slice(0, 4)).toEqual(['→ now working on "Trace the race"', "  why: tests flake", "  done when: cause known", "  □ Fix token expiry"]);
+    expect(open.expanded.slice(0, 6)).toEqual([...open.rows.slice(0, 3), "  give up when: cannot reproduce", "  □ Fix token expiry", "    done when: tokens refresh"]);
+    const nested = await run("intent", { action: "open", label: "Read the cache", done: "read" });
+    expect(nested.rows[0]).toBe('→ now working on "Read the cache" · inside "Trace the race"');
+    expect(nested.expanded).toContain('  stack: "Trace the race" > "Read the cache"');
+    expect((await run("intent", { action: "close", outcome: "abandoned" })).rows.slice(0, 2)).toEqual(['• set aside "Read the cache"', '↩ back to "Trace the race"']);
+    expect((await run("intent", { action: "update", label: "Trace the refresh race" })).rows[0]).toBe('✎ updated "Trace the refresh race"');
+    expect((await run("intent", { action: "close", outcome: "success" })).rows.slice(0, 3)).toEqual(['✓ finished "Trace the refresh race"', '→ now working on "Fix token expiry"', "  done when: tokens refresh"]);
+    expect((await run("intent", { action: "close", outcome: "failure" })).rows).toEqual(['✗ failed "Fix token expiry"']);
+
+    // guidance messages bring the same cards, and the notes on a path
+    const mem = r.host.memory!;
+    const guide = (content: string) => guidanceRenderer()({ role: "custom", customType: GUIDANCE_TYPE, content, display: true, timestamp: 0 }, { expanded: false, outputPad: 0 } as never, { ...theme, bg: theme.fg } as never)!.render(200).slice(1, -1).map((l) => l.trimEnd());
+    const cards = renderCards([id, rule].map((i) => mem.graph.get(i)!), mem.graph, mem.paths, { budgetTokens: 1000, captionIds: new Set([rule]) });
+    expect(guide(renderLateCards({ label: "Trace the race" } as Intent, cards.text))).toEqual(['realctx2 memory  2 memories for "Trace the race"', `  m:${id}  TokenCache.refresh must be single-flight.`, `  m:${rule}  Auth code must not log tokens`, "  ... (full text)"]);
+    const notes = mem.delivery.block({ action: "read", paths: ["src/auth/tokenCache.ts"] }, { visible: () => false, turnTokensLeft: 1000 })!;
+    expect(guide(notes.text)).toEqual(["realctx2 paths  2 notes on src/auth/tokenCache.ts", `  m:${rule}  Auth code must not log tokens`, `  m:${id}  TokenCache.refresh must be single-flight.`, "  ... (full text)"]);
+
+    const east = idOf((await run("remember", { text: "The staging cluster lives in us-east-2.", scope: "project", urgency: "passive" })).text);
+    await run("remember", { text: "The staging cluster lives in eu-west-1.", scope: "project", urgency: "passive" });
+    const unclear = await run("forget", { target: "where the staging cluster lives", reason: "moved" });
+    expect(unclear.rows.slice(0, 2)).toEqual([expect.stringMatching(/^• .*Nothing was changed\.$/), "  closest memories:"]);
+    expect(unclear.rows).toContainEqual(expect.stringMatching(new RegExp(`^  m:${east}  \\d+%  The staging cluster lives in us-east-2$`)));
+    expect((await run("forget", { target: `m:${id}`, reason: "obsolete" })).rows).toEqual(['✓ retired "TokenCache.refresh must be single-flight" · project', `  undo: /realctx2 restore m:${id}`]);
+    expect((await run("forget", { target: `m:${rule}`, reason: "obsolete", purge: true })).rows).toEqual(['✓ purged "Auth code must not log tokens" · project', `  undo until this session ends: /realctx2 restore m:${rule}`]);
+    expect((await run("recall", { id: "m:zzzzzzzz" })).rows[0]).toMatch(/^✗ No memory \[m:zzzzzzzz\] is visible here\./);
     await r.host.shutdown({ spawnWorker: false });
   });
 });
