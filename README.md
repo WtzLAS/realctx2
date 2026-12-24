@@ -92,7 +92,7 @@ are available through the bundled `realctx2` skill (`/realctx2 <command>`).
 
 ## Configuration
 
-The global file is `~/.pi/agents/realctx2/config.json` (`REALCTX2_HOME` moves the directory). A
+The global file is `~/.pi/agent/realctx2/config.json` (`REALCTX2_HOME` moves the directory). A
 trusted project may tighten a short allow-list of keys in `projects/<key>/config.json` under that directory.
 Every key and default is in [`src/core/config.ts`](src/core/config.ts) and §9.4 of the design.
 
@@ -123,7 +123,7 @@ realctx2 uses three outside resources. Each one is optional:
 - **Commands** (§10): `/realctx2 <command>` in pi, `/realctx2:<command>` in Claude Code. Run
   `/realctx2` (pi) or `/realctx2:realctx2` (Claude Code) for the list. `status` and `doctor` are
   the places to start.
-- **Stores**: `~/.pi/agents/realctx2/global/` and `~/.pi/agents/realctx2/projects/<key>/`.
+- **Stores**: `~/.pi/agent/realctx2/global/` and `~/.pi/agent/realctx2/projects/<key>/`.
   Nothing is published to Git. A local store doesn't mean offline operation: the configured
   harness and model providers may receive relevant memory text.
 
@@ -152,10 +152,12 @@ not scan your disk for repositories. An untrusted session cannot access other ro
 
 ### Upgrading from personal and shared stores
 
-The default home moves from `~/.pi/agent/realctx2` to `~/.pi/agents/realctx2`. Explicit
-`REALCTX2_HOME` or `PI_CODING_AGENT_DIR` overrides still apply. The old `share` and `git` commands
-are retired. Close older sessions before
-upgrading so an old writer cannot recreate a checkout store.
+Close older sessions before upgrading so they don’t recreate the old stores. On startup,
+realctx2 automatically moves `~/.pi/agents/realctx2` to `~/.pi/agent/realctx2`. If both
+exist, it moves only non-conflicting files and whole stores, leaving conflicts in the old
+location. Setting `REALCTX2_HOME` or `PI_CODING_AGENT_DIR` skips this move.
+
+The old `share` and `git` commands are retired.
 
 On opening a trusted project, realctx2 adopts its local personal store and imports
 `<root>/.pi/realctx2/` into it. The detached worker also visits other known trusted roots.
@@ -235,7 +237,7 @@ and Windows.
 
 | Variable | Effect |
 |---|---|
-| `REALCTX2_HOME` | Store directory (default `~/.pi/agents/realctx2`) |
+| `REALCTX2_HOME` | Store directory (default `~/.pi/agent/realctx2`) |
 | `REALCTX2_DISABLE=1` | The pi extension does nothing |
 | `REALCTX2_NO_WORKER=1` | No detached worker at session end |
 | `REALCTX2_UNTRUSTED=1` | Claude Code: disable cross-project access, legacy checkout migration and project config |

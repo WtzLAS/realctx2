@@ -71,8 +71,8 @@ Owner: laserrks · Harnesses (v1): [pi](https://docs.pi.dev/latest/extensions) (
 
   | Scope | Location | Synced? |
   |---|---|---|
-  | Global | `~/.pi/agents/realctx2/global/` | No |
-  | Project | `~/.pi/agents/realctx2/projects/<projectKey>/` | No |
+  | Global | `~/.pi/agent/realctx2/global/` | No |
+  | Project | `~/.pi/agent/realctx2/projects/<projectKey>/` | No |
 
   - Each graph has a short-term layer and a long-term layer, with typed edges inside and across them.
   - Edges from short-term to long-term count less toward centrality.
@@ -494,10 +494,10 @@ realctx2-claude/
 - **The plugin directory is part of the npm package** and loads the package's `dist/` or `src/` (next to it, through `REALCTX2_PACKAGE`, or from the global modules). A marketplace install copies only the plugin directory; when no package is found, the MCP launcher installs the package of the plugin's version into `${CLAUDE_PLUGIN_DATA}/runtime/<version>` (GitHub tarball of the tag `v<version>`, else of `main` at that version, with its runtime dependencies next to it, outside `node_modules` so Node can strip the sources' types). The install runs in its own process group and the launcher waits for it within the MCP startup timeout; one that takes longer completes for the next connection. The engine host's import graph must not load pi's packages (optional peer dependencies).
 - **Skills are generated** from the command table (§10) at build time, one per command, so each command has its own `/realctx2:<command>` with an argument hint. A skill runs `realctx2-hook command <name>` and passes its arguments on stdin, so quotes and shell characters need no escaping. Only commands that only read may be invoked by the model on its own.
 - **Hooks are thin.** Each hook is a command that forwards the event's JSON to the server over a local socket and prints the server's answer.
-  - The socket lives under `${CLAUDE_PLUGIN_DATA}` (or the temp directory when that path is too long for a Unix socket). Each server registers its socket, PID and parent PIDs in `~/.pi/agents/realctx2/claude-code/run/`; a hook finds its server by session ID, else by a shared ancestor process (the same Claude Code process).
+  - The socket lives under `${CLAUDE_PLUGIN_DATA}` (or the temp directory when that path is too long for a Unix socket). Each server registers its socket, PID and parent PIDs in `~/.pi/agent/realctx2/claude-code/run/`; a hook finds its server by session ID, else by a shared ancestor process (the same Claude Code process).
   - Every hook has a timeout.
   - On failure, a hook prints nothing, so Claude Code continues normally.
-- **Same stores as pi.** The stores are in `~/.pi/agents/realctx2/`, exactly as for pi, so pi and Claude Code on one machine share memory.
+- **Same stores as pi.** The stores are in `~/.pi/agent/realctx2/`, exactly as for pi, so pi and Claude Code on one machine share memory.
 - **Child-process guard.** Every process realctx2 starts carries `REALCTX2_CHILD=1`. When they see it, realctx2's hooks do nothing and its server runs in aux mode (§4.6.4).
 
 #### 4.6.2 Event map
@@ -557,12 +557,12 @@ Claude Code doesn't let a plugin edit earlier messages, so consolidation runs in
 
 - **Auto memory is turned off for the user** (decided). Running Claude Code's auto memory alongside realctx2 would give two competing memory systems.
   - Plugins can't run anything when they are installed, so the first Claude Code session after install sets `autoMemoryEnabled: false` in `~/.claude/settings.json`. That covers every project.
-  - The previous value is kept in `~/.pi/agents/realctx2/claude-code/settings-backup.json`, and `/realctx2 uninstall` restores it.
+  - The previous value is kept in `~/.pi/agent/realctx2/claude-code/settings-backup.json`, and `/realctx2 uninstall` restores it.
   - `doctor` warns if auto memory is back on.
 - **Existing auto-memory notes are imported**, one project at a time (decided).
   - At a project's first realctx2 session, the notes in its auto-memory directory (`~/.claude/projects/<project>/memory/`: `MEMORY.md` and its topic files) are sliced by the ingest pipeline (§6.9.2).
   - The decision model chooses each item's scope (§6.3), Global included, and its urgency (§6.10.1).
-  - The notes are then copied to `~/.pi/agents/realctx2/backups/auto-memory/<project>/<time>/` and deleted.
+  - The notes are then copied to `~/.pi/agent/realctx2/backups/auto-memory/<project>/<time>/` and deleted.
   - Imported items get `origin: "auto-memory"` and are not pinned, because they are Claude's own notes rather than the user's (§6.3.1). `status` reports the import.
 - **Instruction files.** After ingest, realctx2 adds the repo's instruction-file patterns to `claudeMdExcludes` in `.claude/settings.local.json`, so Claude Code ignores any that reappear (§6.9.5).
 
@@ -570,7 +570,7 @@ Claude Code doesn't let a plugin edit earlier messages, so consolidation runs in
 
 Claude Code has no session entries like pi's (§5.1), so realctx2 keeps each session's state in a log of its own.
 
-- **Where:** `~/.pi/agents/realctx2/sessions/<sessionId>/state.jsonl`, one record per change. Records have the same shapes as pi's `realctx2.*` entries (Appendix B): intents, consolidation records (behind `t:` IDs), deliveries, attributions and statistics.
+- **Where:** `~/.pi/agent/realctx2/sessions/<sessionId>/state.jsonl`, one record per change. Records have the same shapes as pi's `realctx2.*` entries (Appendix B): intents, consolidation records (behind `t:` IDs), deliveries, attributions and statistics.
 - **What `SessionStart` does with it:**
 
   | Source | Session state |
@@ -868,7 +868,7 @@ Knowledge:
 Hippocam has no such guard; this is a realctx2 extension.
 
 - In `tool_result`, if a result exceeds `maxToolResultTokens` (default 0.15W):
-  - store the full output in `~/.pi/agents/realctx2/sessions/<sid>/blobs/<sha256>`;
+  - store the full output in `~/.pi/agent/realctx2/sessions/<sid>/blobs/<sha256>`;
   - patch the result to its head and tail plus an `[o:…]` ID, which `recall` pages through.
 - This stops a single round from exhausting the window.
 
@@ -1031,7 +1031,7 @@ evidence in a project, rechecking sensitivity and retaining the source memories.
 **Directory layout**
 
 ```text
-~/.pi/agents/realctx2/
+~/.pi/agent/realctx2/
 ├── config.json                  # global configuration (providers, thresholds)
 ├── machine.json                 # { actorId, createdAt }: this machine's id (maps to Loro PeerIDs, §7.8)
 ├── global/                      # Global scope store (§7.4)
@@ -1464,7 +1464,7 @@ Operators with no candidates are masked out (E). Every operator output is writte
 - **Action (E):** a = (operator o, candidate c, instantiation θ), factorized as π(a|s) = π(o|s) · π(c|s, o) · π(θ|s), with five categorical heads: k, p, m, dimension, frame.
 - **Network (E):** a 2-layer MLP. realctx2 defaults: 64 hidden units, ReLU, Adam with lr = 1e-3.
 - **Utility predictor q_ψ (E):** before each action, record Û = q_ψ(s, a). In realctx2 it is a 2-layer MLP regressor trained with MSE on the logged (s, a, U) at every policy update.
-- **Scope:** one policy per user and machine, shared by all scopes, with the scope as a state feature. It is stored in `~/.pi/agents/realctx2/evolution/` and never synced.
+- **Scope:** one policy per user and machine, shared by all scopes, with the scope as a state feature. It is stored in `~/.pi/agent/realctx2/evolution/` and never synced.
 
 **State features**
 
@@ -1574,8 +1574,8 @@ Model calls must use the harness's own model access and login (decided). So main
 | **Model-dependent** | Inside the session process: the pi extension, or the Claude Code plugin's MCP server | After 2 idle minutes (pi: `agent_settled` plus a timer; Claude Code: the server's idle timer); on `/realctx2 maintain` | Idle harvest, re-verification (§6.8.6), settling conflicts and flagged memories (§6.7.1), re-slicing changed imported files (§6.9.1), the auto-memory import (§4.6.5), conflict re-checks, fusion, EvoDisco attempts with semantic checks and the teacher, policy update |
 
 - **Yielding to the user.** Model-dependent work runs in small steps and is aborted as soon as the user acts (pi `input`, Claude Code `UserPromptSubmit`). An aborted step is retried later.
-- **Leftover work.** Model-dependent work still pending at session end is written to `~/.pi/agents/realctx2/queue/`, and the next session in either harness picks it up during idle time.
-- **Locking:** one lock file per scope in `~/.pi/agents/realctx2/locks/`, never inside the repo.
+- **Leftover work.** Model-dependent work still pending at session end is written to `~/.pi/agent/realctx2/queue/`, and the next session in either harness picks it up during idle time.
+- **Locking:** one lock file per scope in `~/.pi/agent/realctx2/locks/`, never inside the repo.
 - **Per pass and scope:** hygiene, then A = 8 strategy attempts (ours).
 - **Daily budgets:** caps on aux and decision tokens (§9.5); 0 turns a cap off. When a budget runs out, the pass ends cleanly. Re-verification has no cap and doesn't count toward the aux budget by default (§6.8.6).
 - **Other projects:** quality passes use the owning store lock and maintenance schedule. The detached worker runs model-free hygiene, path reconciliation and compaction for known trusted roots.
@@ -1643,7 +1643,7 @@ There is no review queue (decided). The aux model (`review.resolve`, read-only t
   - A rewrite or merge is a **new memory** that supersedes the old ones (§6.5.5). It keeps the higher standing of what it replaces (origin, pin, severity, urgency), their paths, triggers, evidence and relations. The old memories only get `validTo`.
   - `/realctx2 restore <id>` on any of the old ones retires the replacement and brings back everything it had replaced, through later rewrites too. Restoring the replacement puts it back in force.
 - **No question is asked twice.** Each decision is logged with a hash of the texts and flags it was about, so an unclear or undone one isn't repeated until a text or the evidence changes. A question that got no usable answer is left for the next session.
-- **The log** is `~/.pi/agents/realctx2/decisions.jsonl`, shown by `/realctx2 decisions`. It also records what re-verification rewrote or retired (§6.8.6). It names memories by ID and never copies their text; a purge drops the records about the purged memory.
+- **The log** is `~/.pi/agent/realctx2/decisions.jsonl`, shown by `/realctx2 decisions`. It also records what re-verification rewrote or retired (§6.8.6). It names memories by ID and never copies their text; a purge drops the records about the purged memory.
 
 ### 6.8 Path anchors and path tracking
 
@@ -1885,7 +1885,7 @@ Imported lines keep the imported file as their source. **Imported files are neve
    `--dry-run` writes this report and changes nothing.
 7. **Delete and ignore.**
    - **Files committed as they are** (HEAD matches the working tree) are deleted from the working tree. The deletions show in `git status` next to the new update files, so both land in the same commit. Git history keeps the old content.
-   - **Every other file** is first copied to `~/.pi/agents/realctx2/backups/instructions/<time>/`, then deleted: files git doesn't track (`CLAUDE.local.md`, files under the home directory), and tracked files with uncommitted or staged changes, whose current content git history doesn't hold. This is checked at deletion time, and the preview labels each file accordingly.
+   - **Every other file** is first copied to `~/.pi/agent/realctx2/backups/instructions/<time>/`, then deleted: files git doesn't track (`CLAUDE.local.md`, files under the home directory), and tracked files with uncommitted or staged changes, whose current content git history doesn't hold. This is checked at deletion time, and the preview labels each file accordingly.
    - **A file that changed on disk after it was sliced** (edited during slicing or before the confirmation) is kept: its new content was never sliced. The report lists it, and the next ingest picks up the changed sections.
    - realctx2 then ignores instruction files for this project (§6.9.5).
 
@@ -2010,8 +2010,9 @@ A memory that keeps being broken is pushed harder (decided).
 
 ### 7.2 Upgrading
 
-The default home is now `~/.pi/agents/realctx2`. Move the former singular-agent home
-once, without replacing an existing store. An old local project graph is adopted in place.
+The default home is `~/.pi/agent/realctx2`. On startup, move `~/.pi/agents/realctx2` there
+without replacing existing files or merging stores. Skip this move for explicit home or
+agent directory overrides. An old local project graph is adopted in place.
 On trusted startup or worker maintenance, inventory the legacy checkout store, reject
 incomplete or linked inputs and back up its files. Import by state, remapping path IDs.
 Persist a migration receipt in the same update, verify it in a fresh read of disk, and
@@ -2080,7 +2081,7 @@ Both scopes use `store.json`, immutable `updates/*.loro` files and paired `snaps
    - The index stores the document version it reflects and catches up incrementally.
    - If the version went backwards (a branch switch or a revert), the index is rebuilt.
 
-The derived index lives in `~/.pi/agents/realctx2/cache/<storeId>/index.sqlite` and is never synced. Embeddings stay local, so different machines may use different embedding models.
+The derived index lives in `~/.pi/agent/realctx2/cache/<storeId>/index.sqlite` and is never synced. Embeddings stay local, so different machines may use different embedding models.
 
 ### 7.7 Compaction with shallow snapshots
 
@@ -2120,7 +2121,7 @@ Loro operation IDs are (PeerID, counter) pairs, and two live writers must never 
 
 - **Default:** a random 64-bit PeerID per process. This is Loro's default and is safe without any coordination.
 - **Optional reuse**, to keep version vectors small for heavy users:
-  - A local lease pool in `~/.pi/agents/realctx2/peers/<storeId>.json`, guarded by an OS file lock.
+  - A local lease pool in `~/.pi/agent/realctx2/peers/<storeId>.json`, guarded by an OS file lock.
   - A released PeerID is reused only if no live process holds it **and** the document being opened already contains the frontiers recorded when it was released.
   - After a branch switch, that check fails (the peer's later operations aren't on this branch), so a fresh PeerID is used instead.
   - This mirrors Loro's browser-only `peer-lease` library, with the branch check added.
@@ -2439,7 +2440,7 @@ The thresholds in this document are dense-cosine values. MaxSim scores use a dif
   - Pairs only exist above the current threshold, so 5% (`belowSample: 0.05`) of the pairs that fall just below it are also sent to the decision model. The fit then sees both sides of the line.
   - **Inverse-probability weighting.** Because below-threshold pairs are sampled at rate `p_s = 0.05` while above-threshold pairs are logged at rate `1.0`, every sampled below-threshold pair carries weight `1 / p_s` (20×) during the refit so the precision/recall estimate is unbiased.
   - A refit moves a threshold by at most 0.05. Dense thresholds start from the values in this document.
-- **Storage.** Results are kept in `~/.pi/agents/realctx2/models/<modelKey>.json`. `doctor` shows the current thresholds and their sample sizes, and warns when calibration is missing or out of date.
+- **Storage.** Results are kept in `~/.pi/agent/realctx2/models/<modelKey>.json`. `doctor` shows the current thresholds and their sample sizes, and warns when calibration is missing or out of date.
 
 #### 9.2.5 Requests, embedding work and model changes
 
@@ -2518,7 +2519,7 @@ Each role has its own thinking level, using pi's levels: `off`, `minimal`, `low`
 
 ### 9.4 Configuration
 
-The global configuration lives in `~/.pi/agents/realctx2/config.json`. Model ids below are examples, so use the ids your endpoints expose.
+The global configuration lives in `~/.pi/agent/realctx2/config.json`. Model ids below are examples, so use the ids your endpoints expose.
 
 ```json
 {
@@ -3041,7 +3042,7 @@ interface EmbeddingClient<K extends "dense" | "multivector"> {
 
 ### B.4 Turn index (§5.6)
 
-One SQLite file per project: `~/.pi/agents/realctx2/cache/turns/<projectKey>.sqlite`.
+One SQLite file per project: `~/.pi/agent/realctx2/cache/turns/<projectKey>.sqlite`.
 
 ```sql
 CREATE TABLE turns (

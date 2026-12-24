@@ -1,7 +1,7 @@
 /**
  * Session state for Claude Code (§4.6.6): Claude Code has no session entries like pi's, so each
  * session's realctx2 records live in a log of their own,
- * `~/.pi/agents/realctx2/sessions/<sessionId>/state.jsonl`, one record per change, in the same
+ * `~/.pi/agent/realctx2/sessions/<sessionId>/state.jsonl`, one record per change, in the same
  * shapes as pi's `realctx2.*` entries. Guidance realctx2 injected is logged next to them, since
  * hooks return it as `additionalContext` and it has no entry of its own in the transcript.
  */

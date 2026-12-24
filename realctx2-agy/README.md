@@ -1,7 +1,7 @@
 # realctx2 for Antigravity (`agy`)
 
 Long-term memory management for Antigravity (`agy` CLI, Antigravity 2.0, and Antigravity IDE),
-using the same local global and project memory stores (`~/.pi/agents/realctx2/`) as the `pi` extension and Claude Code plugin.
+using the same local global and project memory stores (`~/.pi/agent/realctx2/`) as the `pi` extension and Claude Code plugin.
 
 Antigravity manages its own context window, so this plugin runs in **memory-only mode**
 (no context engine, intent stack, or turn consolidation).
@@ -50,7 +50,7 @@ agy plugin install /path/to/realctx2/realctx2-agy
 
 ## Configuration
 
-Uses the shared `~/.pi/agents/realctx2/config.json` (override with `REALCTX2_HOME`).
+Uses the shared `~/.pi/agent/realctx2/config.json` (override with `REALCTX2_HOME`).
 Configure Antigravity aux sessions under `providers.aux.agy`:
 
 ```json

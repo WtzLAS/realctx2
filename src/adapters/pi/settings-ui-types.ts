@@ -38,7 +38,7 @@ export interface Realctx2SettingsOptions {
   effectiveConfig?: Config;
   /** Keys overridden by trusted project config. */
   projectOverrides?: readonly string[];
-  /** Path displayed in header (e.g. ~/.pi/agents/realctx2/config.json). */
+  /** Path displayed in header (e.g. ~/.pi/agent/realctx2/config.json). */
   configPath: string;
   /** Live provider health for endpoint status summaries. */
   displayContext?: SettingsDisplayContext;

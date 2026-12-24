@@ -29,7 +29,7 @@ const TIMEOUT_MS = {
 };
 
 function runDir() {
-  const home = process.env.REALCTX2_HOME || path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agents"), "realctx2");
+  const home = process.env.REALCTX2_HOME || path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"), "realctx2");
   return path.join(home, "agy", "run");
 }
 

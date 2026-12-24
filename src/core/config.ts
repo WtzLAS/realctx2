@@ -1,8 +1,8 @@
 /** Configuration (§9.4): defaults, the global file, and restricted project overrides. */
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, renameSync, rmdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { readJson, writeJson } from "../util/fs.ts";
+import { readJson, withLockSync, writeJson } from "../util/fs.ts";
 import type { AuxRole, AuxTools, ThinkingLevel } from "./types.ts";
 
 export interface DecisionProviderConfig {
@@ -477,26 +477,30 @@ export function agentDir(): string {
 
 function realctx2Home(): string {
   if (process.env.REALCTX2_HOME) return process.env.REALCTX2_HOME;
-  if (process.env.PI_CODING_AGENT_DIR) return join(agentDir(), "realctx2");
-  const home = join(homedir(), ".pi", "agents", "realctx2");
-  relocateHome(join(agentDir(), "realctx2"), home);
+  const home = join(agentDir(), "realctx2");
+  if (!process.env.PI_CODING_AGENT_DIR) relocateHome(join(homedir(), ".pi", "agents", "realctx2"), home);
   return home;
 }
 
 /** Move the old local home once. A hook may already have created a run directory.
  * Move whole stores, never overlay two stores or follow links. */
 export function relocateHome(old: string, home: string): void {
-  if (!existsSync(old) || !lstatSync(old).isDirectory()) return;
+  const entry = (path: string) => lstatSync(path, { throwIfNoEntry: false });
+  if (!entry(old)?.isDirectory()) return;
   const move = (from: string, to: string) => {
-    if (!existsSync(to)) {
-      try { renameSync(from, to); } catch (e) { if (existsSync(from)) throw e; }
-      return;
-    }
-    if (!lstatSync(to).isDirectory() || !lstatSync(from).isDirectory() || existsSync(join(from, "store.json"))) return;
+    const dest = entry(to);
+    if (!dest) return renameSync(from, to);
+    const source = entry(from);
+    if (!source?.isDirectory() || !dest.isDirectory()) return;
+    if (source.dev === dest.dev && source.ino === dest.ino) return;
+    if (entry(join(from, "store.json")) || entry(join(to, "store.json"))) return;
     for (const name of readdirSync(from)) move(join(from, name), join(to, name));
+    if (readdirSync(from).length === 0) rmdirSync(from);
   };
-  mkdirSync(join(home, ".."), { recursive: true });
-  move(old, home);
+  // Concurrent hosts must finish relocation before opening stores. Lock outside both homes.
+  withLockSync(`${home}.migration.lock`, () => {
+    if (entry(old)?.isDirectory()) move(old, home);
+  });
 }
 
 export function claudeDir(): string {
